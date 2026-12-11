@@ -38,6 +38,15 @@ object LiveWebSocketProtocol {
         const val KEEP_SNAPSHOT = "keep_snapshot"
         const val START_VIDEO = "start_video"
         const val TRIGGER_HA_WEBHOOK = "trigger_ha_webhook"
+        const val SET_TIMER = "set_timer"
+        const val SET_ALARM = "set_alarm"
+        const val CONTROL_MEDIA = "control_media"
+        const val ADJUST_VOLUME = "adjust_volume"
+        const val TOGGLE_FLASHLIGHT = "toggle_flashlight"
+        const val OPEN_APP = "open_app"
+        const val MAKE_CALL = "make_call"
+        const val SEND_SMS = "send_sms"
+        const val GET_DEVICE_STATUS = "get_device_status"
         const val WEB_SEARCH = "web_search"
     }
 
@@ -105,6 +114,63 @@ object LiveWebSocketProtocol {
             Tools.TRIGGER_HA_WEBHOOK,
             "Trigger a user-configured Home Assistant smart home automation webhook.",
             Param("name", "STRING", "Configured webhook name; omit for the default.")
+        )
+        fn(
+            Tools.SET_TIMER,
+            "Start a countdown timer on the paired phone/tablet (e.g., \"3분 타이머 맞춰줘\").",
+            Param("seconds", "INTEGER", "Duration in seconds (e.g., 180 for 3 minutes)."),
+            Param("label", "STRING", "Optional timer label."),
+            required = listOf("seconds")
+        )
+        fn(
+            Tools.SET_ALARM,
+            "Set an alarm on the paired phone/tablet (e.g., \"내일 아침 7시 알람 맞춰줘\").",
+            Param("hour", "INTEGER", "Hour in 24-hour format (0-23)."),
+            Param("minute", "INTEGER", "Minute (0-59)."),
+            Param("label", "STRING", "Optional alarm label."),
+            required = listOf("hour", "minute")
+        )
+        fn(
+            Tools.CONTROL_MEDIA,
+            "Control music or media playback on the paired phone/tablet (play, pause, next track, previous track, stop).",
+            Param("action", "STRING", "Playback action.", listOf("play", "pause", "toggle", "next", "previous", "stop")),
+            required = listOf("action")
+        )
+        fn(
+            Tools.ADJUST_VOLUME,
+            "Adjust media volume on the paired phone/tablet (up, down, mute, or set specific percent 0-100).",
+            Param("action", "STRING", "Volume action.", listOf("up", "down", "mute", "set")),
+            Param("percent", "INTEGER", "Target volume 0-100 when action is 'set'."),
+            required = listOf("action")
+        )
+        fn(
+            Tools.TOGGLE_FLASHLIGHT,
+            "Turn the paired phone/tablet rear camera flashlight ON or OFF.",
+            Param("enabled", "BOOLEAN", "true to turn on, false to turn off."),
+            required = listOf("enabled")
+        )
+        fn(
+            Tools.OPEN_APP,
+            "Launch an installed app on the paired phone/tablet by its common name (e.g., YouTube, KakaoTalk, Naver, Spotify, Camera, Settings, Notes).",
+            Param("appName", "STRING", "App name in Korean or English."),
+            required = listOf("appName")
+        )
+        fn(
+            Tools.MAKE_CALL,
+            "Open the phone dialer with a phone number ready to call.",
+            Param("phoneNumber", "STRING", "Phone number digits to dial."),
+            required = listOf("phoneNumber")
+        )
+        fn(
+            Tools.SEND_SMS,
+            "Open the SMS composer prefilled with recipient number and message body.",
+            Param("phoneNumber", "STRING", "Recipient phone number."),
+            Param("message", "STRING", "Text message body."),
+            required = listOf("phoneNumber", "message")
+        )
+        fn(
+            Tools.GET_DEVICE_STATUS,
+            "Check current phone battery level, charging state, glasses battery level, and current media volume."
         )
         if (includeWebSearch) {
             fn(

@@ -1,8 +1,10 @@
 package io.hyeok.openlens.android.service
 
 import io.hyeok.openlens.android.ble.ScannedGlass
+import io.hyeok.openlens.android.data.OpenLensMediaItem
 import io.hyeok.openlens.android.data.TimelineEntry
 import io.hyeok.openlens.android.data.TimelineSessionSummary
+import io.hyeok.openlens.android.network.MediaSyncProgress
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +45,8 @@ data class AppSessionUiState(
     val timelineEntries: List<TimelineEntry> = emptyList(),
     val timelineSessions: List<TimelineSessionSummary> = emptyList(),
     val snapshotFiles: List<File> = emptyList(),
+    val galleryMedia: List<OpenLensMediaItem> = emptyList(),
+    val mediaSyncProgress: MediaSyncProgress = MediaSyncProgress(),
 )
 
 /**

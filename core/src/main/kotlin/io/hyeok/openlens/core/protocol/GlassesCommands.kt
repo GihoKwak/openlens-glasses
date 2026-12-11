@@ -157,6 +157,10 @@ object GlassesCommands {
 
     fun startRtspP2p() = frame(Cmd.CAMERA, 0x02, 0x01, 0x14, 0x01)
     fun startRtspSoftAp() = frame(Cmd.CAMERA, 0x02, 0x01, 0x14, 0x02)
+    /** Starts Wi-Fi Direct P2P HTTP file server (`http://<ip>/files/media.config`) for media import. */
+    fun startMediaTransferP2p() = frame(Cmd.CAMERA, 0x02, 0x01, 0x04, 0x01)
+    /** Closes Wi-Fi media transfer session cleanly after downloads complete. */
+    fun stopMediaTransfer() = frame(Cmd.CAMERA, 0x02, 0x01, 0x09)
     fun stopWifi() = frame(Cmd.CAMERA, 0x02, 0x01, 0x15, 0x01)
 
     fun batteryQuery() = frame(Cmd.BATTERY, 0x00, 0x00)

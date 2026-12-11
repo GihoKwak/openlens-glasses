@@ -64,6 +64,8 @@ class LiveWebSocketProtocolTest {
             listOf(
                 "capture_snapshot", "start_live_vision", "stop_live_vision", "start_navigation", "save_note",
                 "add_calendar_event", "take_photo", "keep_snapshot", "start_video", "trigger_ha_webhook",
+                "set_timer", "set_alarm", "control_media", "adjust_volume", "toggle_flashlight",
+                "open_app", "make_call", "send_sms", "get_device_status",
             ),
             declarations.map { it.s("name") },
         )

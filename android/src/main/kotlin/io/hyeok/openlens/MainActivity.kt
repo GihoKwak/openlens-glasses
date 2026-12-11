@@ -46,9 +46,11 @@ import io.hyeok.openlens.core.realtime.RealtimeConfig
 import kotlinx.coroutines.launch
 import io.hyeok.openlens.android.ble.ScannedGlass
 import io.hyeok.openlens.android.data.SecurePreferences
+import io.hyeok.openlens.android.data.SnapshotStore
 import io.hyeok.openlens.android.service.CompanionAssociator
 import io.hyeok.openlens.android.service.GlassSessionService
 import io.hyeok.openlens.android.service.SessionStateHolder
+import io.hyeok.openlens.android.service.SystemPromptBuilder
 import io.hyeok.openlens.android.ui.components.FloatingTabItem
 import io.hyeok.openlens.android.ui.components.GlassStatusPill
 import io.hyeok.openlens.android.ui.components.IosFloatingTabBar
@@ -62,7 +64,6 @@ import io.hyeok.openlens.android.ui.theme.LocalOpenLensColors
 import io.hyeok.openlens.android.ui.theme.OpenLensTheme
 
 private const val EXTRA_DEBUG_TOOL_PROBE = "debug_tool_probe"
-private const val EXTRA_DEBUG_RTSP_AUDIO = "debug_rtsp_audio"
 private const val EXTRA_DEBUG_ACTION = "debug_action"
 private const val EXTRA_DEBUG_BLE = "debug_ble"
 private const val EXTRA_DEBUG_VISION_MIC = "debug_vision_mic"
@@ -195,20 +196,6 @@ class MainActivity : ComponentActivity() {
             prefsVersion.value++
             Log.i("GlassSessionService", "debug vision mic = ${if (prefs.liveVisionGlassesMic) "glasses" else "phone"}")
         }
-
-        // Debug builds only: `--es debug_rtsp_audio tcp|tcp_audio_first|udp` picks how the next RTSP
-        // session requests the camera's audio track (kept until the process dies).
-        val rtspAudio = if (BuildConfig.DEBUG) intent?.getStringExtra(EXTRA_DEBUG_RTSP_AUDIO) else null
-        if (rtspAudio != null) {
-            intent?.removeExtra(EXTRA_DEBUG_RTSP_AUDIO)
-            val allowed = setOf(RtspFrameGrabber.AUDIO_TCP, RtspFrameGrabber.AUDIO_TCP_AUDIO_FIRST, RtspFrameGrabber.AUDIO_UDP)
-            if (rtspAudio in allowed) {
-                RtspFrameGrabber.debugAudioTransport = rtspAudio
-                Log.i("RtspFrameGrabber", "debug audio transport = $rtspAudio")
-            } else {
-                Log.w("RtspFrameGrabber", "unknown debug_rtsp_audio '$rtspAudio' (use ${allowed.joinToString("|")})")
-            }
-        }
     }
 
     /**
@@ -226,10 +213,10 @@ class MainActivity : ComponentActivity() {
             val base = RealtimeConfig(
                 apiKey = apiKey,
                 modelId = prefs.liveModelId,
-                systemInstruction = GlassSessionService.DEFAULT_SYSTEM_INSTRUCTION +
+                systemInstruction = SystemPromptBuilder.DEFAULT_SYSTEM_INSTRUCTION +
                     "\n\n[Live Smart Glasses Runtime State]\n" +
                     "- Glasses camera right now: OFF (call capture_snapshot or start_live_vision before claiming to see anything)\n" +
-                    GlassSessionService.WEB_SEARCH_TOOL_INSTRUCTION,
+                    SystemPromptBuilder.WEB_SEARCH_TOOL_INSTRUCTION,
                 voiceName = prefs.voiceName,
                 enableTools = true,
                 // Mirrors the free-tier session the app ends up in after the native search refusal.
@@ -289,15 +276,15 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshTimelineAndSnapshots() {
         val db = OpenLensApplication.instance.timelineDb
-        val snapDir = getExternalFilesDir("snapshots") ?: filesDir
-        val snaps = snapDir.listFiles { f -> f.extension.equals("jpg", ignoreCase = true) }
-            ?.sortedByDescending { it.lastModified() }
-            ?: emptyList()
+        val store = SnapshotStore(this)
+        val snaps = store.listSnapshots()
+        val gallery = store.listGalleryMedia()
         SessionStateHolder.update {
             it.copy(
                 timelineEntries = db.listRecent(),
                 timelineSessions = db.listSessions(),
                 snapshotFiles = snaps,
+                galleryMedia = gallery,
                 isQuietMode = prefs.quietMode,
                 wakeWordEnabled = prefs.wakeWordEnabled,
             )
@@ -320,7 +307,7 @@ class MainActivity : ComponentActivity() {
                     translateModelId = prefs.translateModelId,
                     translateTargetLang = prefs.translateTargetLang,
                     voiceName = prefs.voiceName,
-                    systemInstruction = GlassSessionService.DEFAULT_SYSTEM_INSTRUCTION,
+                    systemInstruction = SystemPromptBuilder.DEFAULT_SYSTEM_INSTRUCTION,
                     enableGoogleSearch = prefs.liveGoogleSearch,
                     proactiveVideo = prefs.liveProactiveVideo,
                     startOfSpeechSensitivity = GlassSessionService.START_SENSITIVITY,
@@ -479,7 +466,9 @@ class MainActivity : ComponentActivity() {
 
                         "gallery" -> GalleryScreen(
                             snapshotFiles = session.snapshotFiles,
+                            galleryMedia = session.galleryMedia,
                             glassesMediaCountLabel = session.glassesMediaCountLabel,
+                            mediaSyncProgress = session.mediaSyncProgress,
                             onAskAboutSnapshot = { file ->
                                 sendServiceAction(GlassSessionService.ACTION_ASK_SNAPSHOT_FILE) {
                                     putExtra(GlassSessionService.EXTRA_PATH, file.absolutePath)
@@ -488,6 +477,21 @@ class MainActivity : ComponentActivity() {
                             },
                             onRefreshMediaCount = {
                                 sendServiceAction(GlassSessionService.ACTION_REFRESH_MEDIA)
+                            },
+                            onSyncMedia = {
+                                sendServiceAction(GlassSessionService.ACTION_SYNC_MEDIA)
+                            },
+                            onDeleteMedia = { galleryIds, snapshotPaths ->
+                                sendServiceAction(GlassSessionService.ACTION_DELETE_MEDIA) {
+                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_IDS, ArrayList(galleryIds))
+                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
+                                }
+                            },
+                            onSaveSnapshotsToGallery = { snapshotPaths ->
+                                sendServiceAction(GlassSessionService.ACTION_SAVE_SNAPSHOT_TO_GALLERY) {
+                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
+                                }
+                                Toast.makeText(this@MainActivity, "갤러리(OpenLens)에 저장했습니다", Toast.LENGTH_SHORT).show()
                             }
                         )
 
