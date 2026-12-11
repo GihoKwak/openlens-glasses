@@ -87,10 +87,69 @@ class OkHttpLiveProviderTest {
     }
 
     @Test
+    fun `media sent before setupComplete is queued behind the setup message`() = runBlocking {
+        val provider = OkHttpLiveProvider(client = client, endpoint = startServer())
+        // Simulates the glasses mic streaming while the socket is still opening.
+        val connecting = async { provider.connect(RealtimeConfig(apiKey = "test-key")) }
+        while (!provider.isOpenOrOpening) kotlinx.coroutines.delay(1)
+        assertTrue(provider.sendAudioPcm16k(ByteArray(320) { 1 }))
+        assertTrue(provider.sendAudioPcm16k(ByteArray(320) { 2 }))
+        withTimeout(5_000) { connecting.await() }
+
+        assertTrue("\"setup\"" in next(), "first frame on the wire must be setup")
+        assertTrue("audio/pcm;rate=16000" in next())
+        assertTrue("audio/pcm;rate=16000" in next())
+        provider.disconnect()
+    }
+
+    @Test
     fun `connect fails when setup is never confirmed`() = runBlocking {
         val provider = OkHttpLiveProvider(client = client, endpoint = startServer(replySetup = false), setupTimeoutMs = 300)
         val error = runCatching { provider.connect(RealtimeConfig(apiKey = "test-key")) }.exceptionOrNull()
         assertIs<java.io.IOException>(error)
         assertFalse(provider.isConnected)
+    }
+
+    @Test
+    fun `pre-setup 1011 rejection does not emit Closed event that kills fallback retry`() = runBlocking {
+        // First connection rejects setup with 1011 quota error; second succeeds.
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if ("\"setup\"" in text) webSocket.close(1011, "You exceeded your current quota")
+            }
+        }))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                serverSocket = webSocket
+                received += text
+                if ("\"setup\"" in text) webSocket.send("""{"setupComplete":{}}""")
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }))
+        server.start()
+        val wsUrl = server.url("/ws").toString().replaceFirst("http://", "ws://")
+        val provider = OkHttpLiveProvider(client = client, endpoint = wsUrl)
+
+        val closedEvents = mutableListOf<RealtimeEvent.Closed>()
+        val collector = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).run {
+            async {
+                provider.events.collect { if (it is RealtimeEvent.Closed) closedEvents += it }
+            }
+        }
+
+        val err = runCatching { provider.connect(RealtimeConfig(apiKey = "k", enableGoogleSearch = true)) }.exceptionOrNull()
+        assertIs<java.io.IOException>(err)
+        assertTrue("1011" in err.message.orEmpty())
+
+        // Retry with web_search bridge — must succeed cleanly with zero stray Closed events.
+        provider.connect(RealtimeConfig(apiKey = "k", enableGoogleSearch = false, enableWebSearchTool = true))
+        kotlinx.coroutines.delay(150)
+        assertTrue(provider.isConnected)
+        assertTrue(closedEvents.isEmpty(), "stray Closed events: $closedEvents")
+        collector.cancel()
+        provider.disconnect()
     }
 }

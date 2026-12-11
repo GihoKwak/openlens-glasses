@@ -15,17 +15,21 @@ object Cmd {
     const val HEARTBEAT = 0x45
     const val WEAR_DETECT = 0x46
     const val VOICE_STATE = 0x48
-    const val MEDIA_COUNT = 0x49
+    const val CLASSIC_BT = 0x49
     const val VOLUME = 0x51
     const val AI_SHORTCUT = 0x57
     const val AUDIO = 0x59
+    const val LINK_SECURITY = 0x69
+    const val USER_BIND = 0x71
     const val AUTH = 0x72
     const val NOTIFY = 0x73
     const val THUMBNAIL = 0xFD
 }
 
-/** `0x48` voice state codes. */
+/** `0x48` voice playback / state codes. Opening/closing the mic itself uses `0x41 [02,01,07,01]` / `[02,01,0B]`. */
 enum class VoiceState(val code: Int) {
+    PLAYING_START(0x01),
+    PLAYING_HEARTBEAT(0x02),
     LISTENING(0x03),
     END(0x0B),
     NETWORK_ERROR(0xF1);
@@ -84,7 +88,15 @@ data class ClockTime(val year: Int, val month: Int, val day: Int, val hour: Int,
 
 /** Phone → glasses frame builders (docs/protocol.md §3). */
 object GlassesCommands {
-    const val DEFAULT_SNAPSHOT_QUALITY = 4
+    /** Max BLE snapshot clarity level (`5` = Detailed; `2` = 384x288, `4` = 640x480). */
+    /**
+     * Capture quality for one-off snapshots. Measured on firmware 1.00.06: 5 = 960x720, 6 = 1088x816
+     * (the largest); 7 falls back to 640x480.
+     */
+    const val DEFAULT_SNAPSHOT_QUALITY = 6
+
+    /** Value for the stored quality setting (`0x0B`); only 5 has been sent to a device. */
+    const val SNAPSHOT_SETTING_QUALITY = 5
     const val TZ_BYTE_UTC8 = 0x11
 
     private fun frame(cmd: Int, vararg bytes: Int) = BleFrame(cmd, bytesOf(*bytes))
@@ -112,13 +124,36 @@ object GlassesCommands {
     fun timeSyncAt(unixSeconds: Long, offsetSeconds: Int, language: Int): BleFrame =
         timeSync(ClockTime.fromEpochSeconds(unixSeconds, offsetSeconds), offsetSeconds / 3600.0, language)
 
-    // 0x41 camera / media / Wi-Fi
+    // 0x41 camera / media / Wi-Fi / continuous AI voice
     fun cameraConfigQuery() = frame(Cmd.CAMERA, 0x01, 0x02)
+
+    fun takePhoto() = frame(Cmd.CAMERA, 0x02, 0x01, 0x01)
+    fun takePhotoInChat() = frame(Cmd.CAMERA, 0x02, 0x01, 0x19)
+    /** Toggles on-glasses SD video recording (`0x41 [02, 01, 02]`). */
+    fun toggleVideoRecording() = frame(Cmd.CAMERA, 0x02, 0x01, 0x02)
+
+    /** Sets the glasses' default BLE AI snapshot resolution tier (`0..5`, `5` = max clarity). */
+    fun setSnapshotQuality(quality: Int = SNAPSHOT_SETTING_QUALITY): BleFrame {
+        require(quality in 0..5) { "snapshot quality must be in 0..5" }
+        return frame(Cmd.CAMERA, 0x02, 0x0B, quality, quality)
+    }
 
     fun captureSnapshot(quality: Int = DEFAULT_SNAPSHOT_QUALITY): BleFrame {
         require(quality in 0..0xFF) { "quality must be a byte" }
         return frame(Cmd.CAMERA, 0x02, 0x01, 0x06, quality, quality)
     }
+
+    /** Captures a BLE AI snapshot while continuous AI voice chat (`0x07`) is active. */
+    fun captureSnapshotInChat(quality: Int = DEFAULT_SNAPSHOT_QUALITY): BleFrame {
+        require(quality in 0..0xFF) { "quality must be a byte" }
+        return frame(Cmd.CAMERA, 0x02, 0x01, 0x1A, quality, quality)
+    }
+
+    /** Enters continuous AI voice mode so the glasses stream `0x59` Opus without the ~5s 1-shot VAD cutoff. */
+    fun startContinuousAiVoice() = frame(Cmd.CAMERA, 0x02, 0x01, 0x07, 0x01)
+
+    /** Stops the glasses' AI voice / microphone stream cleanly. */
+    fun stopAiVoice() = frame(Cmd.CAMERA, 0x02, 0x01, 0x0B)
 
     fun startRtspP2p() = frame(Cmd.CAMERA, 0x02, 0x01, 0x14, 0x01)
     fun startRtspSoftAp() = frame(Cmd.CAMERA, 0x02, 0x01, 0x14, 0x02)
@@ -131,13 +166,21 @@ object GlassesCommands {
     fun setWakeWord(enabled: Boolean) = frame(Cmd.WAKE_WORD, 0x02, if (enabled) 1 else 0)
 
     fun heartbeat() = frame(Cmd.HEARTBEAT, 0x07, 0x01)
+    fun rtspHeartbeat() = frame(Cmd.HEARTBEAT, 0x04, 0x01)
 
     fun wearDetectQuery() = frame(Cmd.WEAR_DETECT, 0x01, 0x00)
     fun setWearDetect(enabled: Boolean) = frame(Cmd.WEAR_DETECT, 0x02, if (enabled) 1 else 0)
 
     fun voiceState(state: VoiceState) = frame(Cmd.VOICE_STATE, 0x02, state.code)
 
-    fun mediaCountQuery() = frame(Cmd.MEDIA_COUNT, 0x01, 0x00)
+    /** Media not yet imported; answered by `0x41 [02, 04, n1 LE16, n2 LE16, n3 LE16, ...]`. */
+    fun mediaCountQuery() = frame(Cmd.CAMERA, 0x02, 0x04)
+
+    /** Classic Bluetooth (A2DP/HFP) switch and link state of the glasses. */
+    fun classicBtQuery() = frame(Cmd.CLASSIC_BT, 0x01, 0x00)
+
+    /** Turns the glasses' Classic Bluetooth switch on so the audio profiles can (re)connect. */
+    fun classicBtEnable() = frame(Cmd.CLASSIC_BT, 0x02, 0x01)
 
     fun volumeQuery() = frame(Cmd.VOLUME, 0x01)
 
@@ -160,6 +203,40 @@ object GlassesCommands {
 
     fun shortcutQuery() = frame(Cmd.AI_SHORTCUT, 0x01)
     fun setShortcut(typeId: Int) = frame(Cmd.AI_SHORTCUT, 0x02, typeId)
+
+    /** Queries the firmware BLE LE link encryption / pairing state (`0x69 [01, 01, 00]`). */
+    fun linkSecurityQuery() = frame(Cmd.LINK_SECURITY, 0x01, 0x01, 0x00)
+
+    /** Requests firmware-initiated BLE SMP encryption on the active GATT link (`0x69 [02, 02, 00]`). */
+    fun requestLinkSecurity() = frame(Cmd.LINK_SECURITY, 0x02, 0x02, 0x00)
+
+    /** Reads the currently bound user ID from the glasses (`0x71 [01]`). */
+    fun userBindRead() = frame(Cmd.USER_BIND, 0x01)
+
+    /** Writes a user binding ID to the glasses (`0x71 [02, len, utf8...]`). */
+    fun userBindWrite(userId: String): BleFrame {
+        val id = userId.encodeToByteArray()
+        require(id.size in 1..64) { "userId must be 1..64 UTF-8 bytes" }
+        val p = ByteArray(2 + id.size)
+        p[0] = 0x02
+        p[1] = id.size.toByte()
+        id.copyInto(p, 2)
+        return BleFrame(Cmd.USER_BIND, p)
+    }
+
+    /** Verifies a user binding ID against the glasses (`0x71 [03, len, utf8...]`). */
+    fun userBindVerify(userId: String): BleFrame {
+        val id = userId.encodeToByteArray()
+        require(id.size in 1..64) { "userId must be 1..64 UTF-8 bytes" }
+        val p = ByteArray(2 + id.size)
+        p[0] = 0x03
+        p[1] = id.size.toByte()
+        id.copyInto(p, 2)
+        return BleFrame(Cmd.USER_BIND, p)
+    }
+
+    /** Clears the glasses' stored user binding ID (`0x71 [04]`). */
+    fun userBindClear() = frame(Cmd.USER_BIND, 0x04)
 
     fun authChallengeRequest() = frame(Cmd.AUTH, 0x01, 0x01)
 

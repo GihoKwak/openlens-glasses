@@ -7,8 +7,10 @@ import android.provider.CalendarContract
 import io.hyeok.openlens.android.data.SecurePreferences
 import io.hyeok.openlens.android.data.TimelineDatabase
 import io.hyeok.openlens.android.data.TimelineEntry
+import io.hyeok.openlens.core.realtime.FreeWebSearchBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -32,12 +34,19 @@ class PhoneActionExecutor(
     private val httpClient: OkHttpClient,
     private val onGlassesTool: suspend (toolName: String, args: JsonObject) -> JsonObject,
 ) {
+    private val webSearchBridge = FreeWebSearchBridge(client = httpClient)
+
     suspend fun execute(name: String, args: JsonObject): JsonObject = when (name) {
         "capture_snapshot",
         "start_live_vision",
         "stop_live_vision",
         "take_photo",
+        "keep_snapshot",
         "start_video" -> onGlassesTool(name, args)
+
+        "web_search" -> runWebSearch(
+            query = (args["query"] ?: args["q"])?.jsonPrimitive?.contentOrNull.orEmpty()
+        )
 
         "start_navigation" -> startNavigation(
             destination = (args["destination"] ?: args["place"])?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -69,6 +78,25 @@ class PhoneActionExecutor(
         else -> buildJsonObject {
             put("ok", JsonPrimitive(false))
             put("error", JsonPrimitive("Unknown tool: $name"))
+        }
+    }
+
+    private suspend fun runWebSearch(query: String): JsonObject {
+        val res = webSearchBridge.search(query, prefs.apiKey)
+        return if (res.ok) {
+            buildJsonObject {
+                put("ok", JsonPrimitive(true))
+                put("provider", JsonPrimitive(res.provider))
+                put("summary", JsonPrimitive(res.summary))
+                if (res.sources.isNotEmpty()) {
+                    put("sources", JsonArray(res.sources.map { JsonPrimitive(it) }))
+                }
+            }
+        } else {
+            buildJsonObject {
+                put("ok", JsonPrimitive(false))
+                put("error", JsonPrimitive(res.error ?: "웹 검색 실패"))
+            }
         }
     }
 

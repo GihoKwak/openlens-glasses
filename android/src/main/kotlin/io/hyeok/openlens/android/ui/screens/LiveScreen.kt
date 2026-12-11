@@ -1,5 +1,6 @@
 package io.hyeok.openlens.android.ui.screens
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,17 +31,22 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.hyeok.openlens.android.service.LiveChatTurn
 import io.hyeok.openlens.android.ui.components.IosGroupedSection
 import io.hyeok.openlens.android.ui.components.IosSegmentedControl
 import io.hyeok.openlens.android.ui.theme.LocalOpenLensColors
+import java.io.File
 
 data class LiveUiState(
     val connected: Boolean = false,
@@ -49,6 +57,7 @@ data class LiveUiState(
     val isLiveVisionOn: Boolean = false,
     val isQuietMode: Boolean = false,
     val statusLine: String = "AI 버튼 1회 또는 음성 호출어로 시작",
+    val sessionTurns: List<LiveChatTurn> = emptyList(),
     val lastUserTranscript: String = "",
     val lastAssistantTranscript: String = "",
     val lastSnapshotInfo: String? = null,
@@ -189,32 +198,76 @@ fun LiveScreen(
             }
         }
 
-        // Live transcript card
+        // Live conversation room card (keeps same-session chat thread cleanly)
         IosGroupedSection(header = "실시간 대화") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (ui.lastSnapshotInfo != null) {
+                if (ui.isLiveVisionOn && ui.lastSnapshotInfo != null) {
                     Text(
-                        text = "스냅샷 · ${ui.lastSnapshotInfo}",
+                        text = "시야 스트림 · ${ui.lastSnapshotInfo}",
                         style = MaterialTheme.typography.labelSmall,
                         color = c.tintBlue
                     )
                 }
-                Text(
-                    text = ui.lastUserTranscript.ifBlank { "말하거나 AI 버튼을 눌러 대화를 시작하세요." },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.labelSecondary
-                )
-                if (ui.lastAssistantTranscript.isNotBlank()) {
+
+                val hasContent = ui.sessionTurns.isNotEmpty() ||
+                    ui.lastUserTranscript.isNotBlank() ||
+                    ui.lastAssistantTranscript.isNotBlank()
+
+                if (!hasContent) {
                     Text(
-                        text = ui.lastAssistantTranscript,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = c.labelPrimary
+                        text = "말하거나 AI 버튼을 눌러 대화를 시작하세요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.labelSecondary
                     )
+                } else {
+                    ui.sessionTurns.takeLast(8).forEach { turn ->
+                        LiveTurnBubbles(turn = turn)
+                    }
+                    if (ui.lastUserTranscript.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(max = 280.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.tintBlue.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = ui.lastUserTranscript,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.labelPrimary
+                                )
+                            }
+                        }
+                    }
+                    if (ui.lastAssistantTranscript.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(max = 300.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.pillBackground)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = ui.lastAssistantTranscript,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = c.labelPrimary
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -263,5 +316,85 @@ fun LiveScreen(
         }
 
         Spacer(modifier = Modifier.height(92.dp))
+    }
+}
+
+@Composable
+private fun LiveTurnBubbles(turn: LiveChatTurn) {
+    val c = LocalOpenLensColors.current
+    val thumbBitmap = remember(turn.snapshotPath) {
+        turn.snapshotPath?.let { p ->
+            val f = File(p)
+            if (f.exists()) runCatching { BitmapFactory.decodeFile(p)?.asImageBitmap() }.getOrNull() else null
+        }
+    }
+
+    if (thumbBitmap != null || turn.userText.isNotBlank()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.tintBlue.copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap,
+                        contentDescription = "첨부 스냅샷",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 160.dp, height = 110.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                }
+                if (turn.userText.isNotBlank()) {
+                    Text(
+                        text = turn.userText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.labelPrimary
+                    )
+                }
+            }
+        }
+    }
+
+    if (turn.assistantText.isNotBlank() || turn.toolBadges.isNotEmpty()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Start
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 300.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.pillBackground)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (turn.toolBadges.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        turn.toolBadges.forEach { badge ->
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.tintBlue
+                            )
+                        }
+                    }
+                }
+                if (turn.assistantText.isNotBlank()) {
+                    Text(
+                        text = turn.assistantText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.labelPrimary
+                    )
+                }
+            }
+        }
     }
 }

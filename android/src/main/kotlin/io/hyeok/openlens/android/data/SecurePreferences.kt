@@ -70,9 +70,74 @@ class SecurePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_WAKE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_WAKE, value).apply()
 
+    /** Whether Live sessions include the Google Search tool (user setting; never changed automatically). */
+    var liveGoogleSearch: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_GOOGLE_SEARCH, true)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_GOOGLE_SEARCH, value).apply()
+
+    /** Sends proactivity {proactiveAudio, proactiveVideo} on gemini-4-live sessions. */
+    var liveProactiveVideo: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_PROACTIVE_VIDEO, true)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_PROACTIVE_VIDEO, value).apply()
+
+    /** Mutes glasses BLE mic during A2DP speaker playback (+ tail) to prevent open-ear self-echo loops. */
+    var echoSuppressionEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ECHO_SUPPRESSION, true)
+        set(value) = prefs.edit().putBoolean(KEY_ECHO_SUPPRESSION, value).apply()
+
+    /**
+     * Continuous vision source. `false` (default): RTSP video with the phone's microphone, since the
+     * firmware refuses its own microphone while streaming. `true`: keep the glasses microphone and
+     * send BLE snapshots instead; the microphone then pauses for roughly two seconds per frame.
+     */
+    var liveVisionGlassesMic: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_VISION_GLASSES_MIC, false)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_VISION_GLASSES_MIC, value).apply()
+
+    /** How much the assistant says per answer: "brief" | "normal" | "detailed". */
+    var answerDetail: String
+        get() = prefs.getString(KEY_ANSWER_DETAIL, "normal") ?: "normal"
+        set(value) = prefs.edit().putString(KEY_ANSWER_DETAIL, value).apply()
+
+    /**
+     * How fast the assistant is asked to speak: "normal" | "fast" | "very_fast". This is an instruction
+     * to the model. Speeding playback up on the phone is not an option: the Live API streams speech at
+     * its spoken pace, so faster playback runs out of audio and stutters (tried at 1.2x).
+     */
+    var speechPace: String
+        get() = prefs.getString(KEY_SPEECH_PACE, "fast") ?: "fast"
+        set(value) = prefs.edit().putString(KEY_SPEECH_PACE, value).apply()
+
+    /** Days a plain snapshot stays on the phone before it is deleted; 0 keeps everything. */
+    var snapshotRetentionDays: Int
+        get() = prefs.getInt(KEY_SNAPSHOT_RETENTION_DAYS, 7)
+        set(value) = prefs.edit().putInt(KEY_SNAPSHOT_RETENTION_DAYS, value).apply()
+
+    /**
+     * How a tool snapshot reaches the model: "fn_parts" (inside the function response),
+     * "client_content" (ordered content, then the response), "realtime_delay" (realtime frame, a
+     * pause, then the response) or "realtime" (frame and response back to back).
+     */
+    var snapshotDelivery: String
+        get() = prefs.getString(KEY_SNAPSHOT_DELIVERY, DEFAULT_SNAPSHOT_DELIVERY) ?: DEFAULT_SNAPSHOT_DELIVERY
+        set(value) = prefs.edit().putString(KEY_SNAPSHOT_DELIVERY, value).apply()
+
+    /**
+     * Experimental: shorten the BLE connection interval for snapshot transfers. Off by default: on
+     * firmware 1.00.06 the glasses twice stopped answering the moment the update took effect.
+     */
+    var bleBoostForSnapshot: Boolean
+        get() = prefs.getBoolean(KEY_BLE_BOOST, false)
+        set(value) = prefs.edit().putBoolean(KEY_BLE_BOOST, value).apply()
+
     var haWebhookUrl: String
         get() = prefs.getString(KEY_HA_URL, "") ?: ""
         set(value) = prefs.edit().putString(KEY_HA_URL, value).apply()
+
+    /** Local user-binding ID presented via `0x71 [03]` / `[02]` after `0x72` auth. */
+    var glassesBindId: String
+        get() = prefs.getString(KEY_GLASSES_BIND_ID, DEFAULT_GLASSES_BIND_ID) ?: DEFAULT_GLASSES_BIND_ID
+        set(value) = prefs.edit().putString(KEY_GLASSES_BIND_ID, value.ifBlank { DEFAULT_GLASSES_BIND_ID }).apply()
 
     // Button remap selections stored as string keys matching RemapAction names
     var remapAiSingleIdle: String
@@ -80,7 +145,7 @@ class SecurePreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_REMAP_SINGLE_IDLE, value).apply()
 
     var remapAiSingleActive: String
-        get() = prefs.getString(KEY_REMAP_SINGLE_ACTIVE, "STOP_OR_INTERRUPT") ?: "STOP_OR_INTERRUPT"
+        get() = prefs.getString(KEY_REMAP_SINGLE_ACTIVE, "STOP_SESSION") ?: "STOP_SESSION"
         set(value) = prefs.edit().putString(KEY_REMAP_SINGLE_ACTIVE, value).apply()
 
     var remapAiDouble: String
@@ -148,11 +213,22 @@ class SecurePreferences(context: Context) {
 
         const val DEFAULT_LIVE_MODEL = "gemini-4-live"
         const val DEFAULT_TRANSLATE_MODEL = "gemini-4-live-translate"
+        const val DEFAULT_GLASSES_BIND_ID = "openlens0000000001"
 
         private const val KEY_API_KEY = "sec_api_key"
         private const val KEY_MANUAL_TICKET = "sec_manual_ticket"
         private const val KEY_HA_TOKEN = "sec_ha_token"
         private const val KEY_DEVICE_MAC = "device_mac"
+        private const val KEY_LIVE_GOOGLE_SEARCH = "live_google_search"
+        private const val KEY_LIVE_PROACTIVE_VIDEO = "live_proactive_video"
+        private const val KEY_ECHO_SUPPRESSION = "echo_suppression"
+        private const val KEY_LIVE_VISION_GLASSES_MIC = "live_vision_glasses_mic"
+        private const val KEY_ANSWER_DETAIL = "answer_detail"
+        private const val KEY_SNAPSHOT_DELIVERY = "snapshot_delivery"
+        private const val KEY_BLE_BOOST = "ble_boost_for_snapshot"
+        const val DEFAULT_SNAPSHOT_DELIVERY = "fn_parts"
+        private const val KEY_SPEECH_PACE = "speech_pace"
+        private const val KEY_SNAPSHOT_RETENTION_DAYS = "snapshot_retention_days"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LIVE_MODEL = "live_model"
         private const val KEY_TRANSLATE_MODEL = "translate_model"
@@ -162,6 +238,7 @@ class SecurePreferences(context: Context) {
         private const val KEY_QUIET_MODE = "quiet_mode"
         private const val KEY_AUTO_WAKE = "auto_wake"
         private const val KEY_HA_URL = "ha_url"
+        private const val KEY_GLASSES_BIND_ID = "glasses_bind_id"
         private const val KEY_REMAP_SINGLE_IDLE = "remap_single_idle"
         private const val KEY_REMAP_SINGLE_ACTIVE = "remap_single_active"
         private const val KEY_REMAP_DOUBLE = "remap_double"

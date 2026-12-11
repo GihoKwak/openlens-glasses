@@ -9,6 +9,7 @@ import io.hyeok.openlens.core.session.RemapAction.CAPTURE_SNAPSHOT_DESCRIBE
 import io.hyeok.openlens.core.session.RemapAction.SAVE_SNAPSHOT_NOTE
 import io.hyeok.openlens.core.session.RemapAction.START_VOICE_LIVE
 import io.hyeok.openlens.core.session.RemapAction.STOP_OR_INTERRUPT
+import io.hyeok.openlens.core.session.RemapAction.STOP_SESSION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_LIVE_VISION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_TRANSLATE
 import io.hyeok.openlens.core.session.RemapAction.TRIGGER_HA_WEBHOOK
@@ -53,6 +54,7 @@ enum class TriggerInput {
 
 enum class RemapAction {
     START_VOICE_LIVE,
+    STOP_SESSION,
     STOP_OR_INTERRUPT,
     CAPTURE_SNAPSHOT_AND_ASK,
     CAPTURE_SNAPSHOT_DESCRIBE,
@@ -64,7 +66,7 @@ enum class RemapAction {
 
 data class ButtonRemapConfig(
     val aiSingleIdle: RemapAction = START_VOICE_LIVE,
-    val aiSingleActive: RemapAction = STOP_OR_INTERRUPT,
+    val aiSingleActive: RemapAction = STOP_SESSION,
     val aiDouble: RemapAction = CAPTURE_SNAPSHOT_AND_ASK,
     val wakeWord: RemapAction = START_VOICE_LIVE,
     /** Suppresses every [SessionEffect.PlayCue]. */
@@ -98,8 +100,9 @@ object Cues {
 }
 
 /**
- * Pure button / wake-word / remote state machine. Entering an active state from [Idle] appends
- * `0x48 [02,03]` (open mic); returning to [Idle] prepends `0x48 [02,0B]` (close mic).
+ * Pure button / wake-word / remote state machine. Entering an active state from [Idle] sends
+ * `0x48 [02,03]` (clear playback) + `0x41 [02,01,07,01]` (continuous AI voice mode); returning to
+ * [Idle] sends `0x41 [02,01,0B]` (stop AI voice) + `0x48 [02,03]`.
  */
 object SessionStateMachine {
     const val DESCRIBE_PROMPT = "Briefly describe what is in front of me."
@@ -111,11 +114,17 @@ object SessionStateMachine {
             TriggerInput.WakeWord -> apply(state, config.wakeWord)
             TriggerInput.WatchToggleTranslate -> apply(state, TOGGLE_TRANSLATE)
             TriggerInput.WatchToggleVision -> apply(state, TOGGLE_LIVE_VISION)
-            TriggerInput.DeviceVoiceEnded, TriggerInput.SilenceTimeout ->
+            // The glasses close their 1-shot mic on their own ~5s VAD; immediately enter continuous
+            // AI voice mode (`0x41 [02,01,07,01]`) so the conversation stays open until silence timeout.
+            TriggerInput.DeviceVoiceEnded ->
+                if (state == Idle) Transition(Idle)
+                else Transition(state, listOf(SendBle(GlassesCommands.startContinuousAiVoice())))
+            TriggerInput.SilenceTimeout ->
                 if (state == Listening) Transition(Idle, listOf(StopRealtime)) else Transition(state)
             TriggerInput.DeviceInterrupted -> when (state) {
                 Idle -> Transition(Idle)
-                Listening -> Transition(Idle, listOf(StopRealtime))
+                // The glasses' own end/abort signal must not close the AI session; re-enter continuous mic mode.
+                Listening -> Transition(Listening, listOf(SendBle(GlassesCommands.startContinuousAiVoice())))
                 Speaking -> Transition(Listening, listOf(InterruptPlayback))
                 Translating, LiveVision -> Transition(state, listOf(InterruptPlayback))
             }
@@ -131,6 +140,11 @@ object SessionStateMachine {
             Speaking -> Transition(Listening, listOf(InterruptPlayback))
             Translating -> Transition(Listening, listOf(StopRealtime, StartRealtime(false)))
             Listening, LiveVision -> Transition(s)
+        }
+        STOP_SESSION -> when (s) {
+            Idle -> Transition(Idle)
+            Listening, Speaking, Translating -> Transition(Idle, listOf(StopRealtime))
+            LiveVision -> Transition(Idle, listOf(StopLiveVision, StopRealtime))
         }
         STOP_OR_INTERRUPT -> when (s) {
             Idle -> Transition(Idle)
@@ -161,9 +175,15 @@ object SessionStateMachine {
     private fun finalize(from: SessionState, t: Transition, quiet: Boolean): Transition {
         val to = t.newState
         val effects = buildList {
-            if (from != Idle && to == Idle) add(SendBle(GlassesCommands.voiceState(VoiceState.END)))
+            if (from != Idle && to == Idle) {
+                add(SendBle(GlassesCommands.stopAiVoice()))
+                add(SendBle(GlassesCommands.voiceState(VoiceState.LISTENING)))
+            }
+            if (from == Idle && to != Idle) {
+                add(SendBle(GlassesCommands.voiceState(VoiceState.LISTENING)))
+                add(SendBle(GlassesCommands.startContinuousAiVoice()))
+            }
             addAll(t.effects)
-            if (from == Idle && to != Idle) add(SendBle(GlassesCommands.voiceState(VoiceState.LISTENING)))
             cueFor(from, to)?.let { add(PlayCue(it)) }
         }
         return Transition(to, if (quiet) effects.filterNot { it is PlayCue } else effects)

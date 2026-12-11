@@ -88,6 +88,18 @@ interface TicketProvider {
 }
 
 /**
+ * Optional ServiceLoader SPI allowing an external local module to supply a [TicketProvider]
+ * without coupling any external endpoints into the open-source core.
+ */
+interface TicketProviderFactory {
+    fun create(
+        deviceMac: String,
+        cachedTicketJson: String?,
+        onSaveCache: (String) -> Unit,
+    ): TicketProvider?
+}
+
+/**
  * Serves a user-provided ticket. Accepted formats:
  * - Base64 of the 264-byte Mode 2 blob
  * - `{"mode":2,"issued":u32,"expires":u32,"signature":"<b64 256B>"}`

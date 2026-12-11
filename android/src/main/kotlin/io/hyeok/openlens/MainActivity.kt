@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -38,6 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import io.hyeok.openlens.android.network.RtspFrameGrabber
+import io.hyeok.openlens.core.realtime.LiveSelfTest
+import io.hyeok.openlens.core.realtime.RealtimeConfig
+import kotlinx.coroutines.launch
 import io.hyeok.openlens.android.ble.ScannedGlass
 import io.hyeok.openlens.android.data.SecurePreferences
 import io.hyeok.openlens.android.service.CompanionAssociator
@@ -55,11 +61,22 @@ import io.hyeok.openlens.android.ui.screens.TimelineScreen
 import io.hyeok.openlens.android.ui.theme.LocalOpenLensColors
 import io.hyeok.openlens.android.ui.theme.OpenLensTheme
 
+private const val EXTRA_DEBUG_TOOL_PROBE = "debug_tool_probe"
+private const val EXTRA_DEBUG_RTSP_AUDIO = "debug_rtsp_audio"
+private const val EXTRA_DEBUG_ACTION = "debug_action"
+private const val EXTRA_DEBUG_BLE = "debug_ble"
+private const val EXTRA_DEBUG_VISION_MIC = "debug_vision_mic"
+private const val EXTRA_DEBUG_SAY = "debug_say"
+private const val EXTRA_DEBUG_SNAPSHOT_DELIVERY = "debug_snapshot_delivery"
+private const val EXTRA_DEBUG_BLE_BOOST = "debug_ble_boost"
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var prefs: SecurePreferences
     private lateinit var associator: CompanionAssociator
     private val prefsVersion = mutableStateOf(0)
+    private val apiTestRunning = mutableStateOf(false)
+    private val apiTestReport = mutableStateOf<String?>(null)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -72,8 +89,15 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             val saved = prefs.savedDeviceMac
-            if (saved.isNotBlank()) associator.startObserving(saved)
-            Toast.makeText(this, "컴패니언 기기 등록 완료", Toast.LENGTH_SHORT).show()
+            val observing = if (saved.isNotBlank()) associator.startObserving(saved) else false
+            Toast.makeText(
+                this,
+                if (observing) "자동 기동 등록 완료 — 안경이 켜지면 자동 연결됩니다"
+                else "기기는 등록됐지만 자동 기동 감시를 켜지 못했습니다",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else {
+            Toast.makeText(this, "컴패니언 기기 등록이 취소됐습니다", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -85,6 +109,7 @@ class MainActivity : ComponentActivity() {
 
         requestNeededPermissions()
         refreshTimelineAndSnapshots()
+        handleLaunchIntent(intent)
 
         setContent {
             OpenLensTheme {
@@ -93,10 +118,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        val savedMac = prefs.savedDeviceMac
+        val st = SessionStateHolder.state.value
+        if (savedMac.isNotBlank() && !st.connected && !st.connecting) {
+            GlassSessionService.startForDevice(this, savedMac)
+        }
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_DEBUG_TOOL_PROBE, false) == true) {
+            intent.removeExtra(EXTRA_DEBUG_TOOL_PROBE)
+            runToolCallProbe()
+        }
+        // Debug builds only: drive the same service actions as the on-screen buttons (works while the
+        // device is locked), e.g. `--es debug_action toggle_vision`, or send one documented BLE frame
+        // with `--es debug_ble "41 0201070 1"`.
+        if (BuildConfig.DEBUG) {
+            val debugAction = when (intent?.getStringExtra(EXTRA_DEBUG_ACTION)) {
+                "toggle_session" -> GlassSessionService.ACTION_TOGGLE_SESSION
+                "toggle_vision" -> GlassSessionService.ACTION_TOGGLE_VISION
+                "snapshot" -> GlassSessionService.ACTION_CAPTURE_SNAPSHOT
+                else -> null
+            }
+            intent?.removeExtra(EXTRA_DEBUG_ACTION)
+            if (debugAction != null) {
+                startService(Intent(this, GlassSessionService::class.java).setAction(debugAction))
+            }
+            val debugBle = intent?.getStringExtra(EXTRA_DEBUG_BLE)
+            intent?.removeExtra(EXTRA_DEBUG_BLE)
+            if (debugBle != null) {
+                startService(
+                    Intent(this, GlassSessionService::class.java)
+                        .setAction(GlassSessionService.ACTION_DEBUG_BLE)
+                        .putExtra(GlassSessionService.EXTRA_DEBUG_HEX, debugBle)
+                )
+            }
+        }
+        if (BuildConfig.DEBUG) {
+            // `--es debug_say look|again|<text_with_underscores>` types a question into the running
+            // Live session; `--es debug_snapshot_delivery fn_parts|client_content|realtime_delay|realtime`
+            // and `--es debug_ble_boost on|off` flip experimental settings.
+            intent?.getStringExtra(EXTRA_DEBUG_SNAPSHOT_DELIVERY)?.let { mode ->
+                intent.removeExtra(EXTRA_DEBUG_SNAPSHOT_DELIVERY)
+                if (mode in setOf("fn_parts", "client_content", "realtime_delay", "realtime")) prefs.snapshotDelivery = mode
+                Log.i("GlassSessionService", "debug snapshot delivery = ${prefs.snapshotDelivery}")
+            }
+            intent?.getStringExtra(EXTRA_DEBUG_BLE_BOOST)?.let { v ->
+                intent.removeExtra(EXTRA_DEBUG_BLE_BOOST)
+                prefs.bleBoostForSnapshot = v == "on"
+                Log.i("GlassSessionService", "debug ble boost = ${prefs.bleBoostForSnapshot}")
+            }
+            intent?.getStringExtra(EXTRA_DEBUG_SAY)?.let { raw ->
+                intent.removeExtra(EXTRA_DEBUG_SAY)
+                val text = when (raw) {
+                    "look" -> "지금 내 눈앞에 뭐가 보여?"
+                    "again" -> "지금은 어때? 다시 봐 봐."
+                    "chat" -> "오늘 저녁 메뉴 하나만 추천해 줘."
+                    else -> raw.replace('_', ' ')
+                }
+                startService(
+                    Intent(this, GlassSessionService::class.java)
+                        .setAction(GlassSessionService.ACTION_DEBUG_SAY)
+                        .putExtra(GlassSessionService.EXTRA_DEBUG_TEXT, text)
+                )
+            }
+        }
+        // Debug builds only: `--es debug_vision_mic glasses|phone` flips the continuous-vision
+        // microphone setting without touching the UI.
+        val visionMic = if (BuildConfig.DEBUG) intent?.getStringExtra(EXTRA_DEBUG_VISION_MIC) else null
+        if (visionMic != null) {
+            intent?.removeExtra(EXTRA_DEBUG_VISION_MIC)
+            prefs.liveVisionGlassesMic = visionMic == "glasses"
+            prefsVersion.value++
+            Log.i("GlassSessionService", "debug vision mic = ${if (prefs.liveVisionGlassesMic) "glasses" else "phone"}")
+        }
+
+        // Debug builds only: `--es debug_rtsp_audio tcp|tcp_audio_first|udp` picks how the next RTSP
+        // session requests the camera's audio track (kept until the process dies).
+        val rtspAudio = if (BuildConfig.DEBUG) intent?.getStringExtra(EXTRA_DEBUG_RTSP_AUDIO) else null
+        if (rtspAudio != null) {
+            intent?.removeExtra(EXTRA_DEBUG_RTSP_AUDIO)
+            val allowed = setOf(RtspFrameGrabber.AUDIO_TCP, RtspFrameGrabber.AUDIO_TCP_AUDIO_FIRST, RtspFrameGrabber.AUDIO_UDP)
+            if (rtspAudio in allowed) {
+                RtspFrameGrabber.debugAudioTransport = rtspAudio
+                Log.i("RtspFrameGrabber", "debug audio transport = $rtspAudio")
+            } else {
+                Log.w("RtspFrameGrabber", "unknown debug_rtsp_audio '$rtspAudio' (use ${allowed.joinToString("|")})")
+            }
+        }
+    }
+
+    /**
+     * Debug builds only: `am start -n <pkg>/.MainActivity --ez debug_tool_probe true` checks whether
+     * the Live model emits function calls for visual requests under the app's real setup and a few
+     * one-change variants. Results go to logcat (`LiveToolProbe`, raw messages under `LiveWire`).
+     */
+    private fun runToolCallProbe() {
+        val apiKey = prefs.apiKey.trim()
+        if (apiKey.isEmpty()) {
+            Log.w("LiveToolProbe", "No API key saved — probe skipped")
+            return
+        }
+        lifecycleScope.launch {
+            val base = RealtimeConfig(
+                apiKey = apiKey,
+                modelId = prefs.liveModelId,
+                systemInstruction = GlassSessionService.DEFAULT_SYSTEM_INSTRUCTION +
+                    "\n\n[Live Smart Glasses Runtime State]\n" +
+                    "- Glasses camera right now: OFF (call capture_snapshot or start_live_vision before claiming to see anything)\n" +
+                    GlassSessionService.WEB_SEARCH_TOOL_INSTRUCTION,
+                voiceName = prefs.voiceName,
+                enableTools = true,
+                // Mirrors the free-tier session the app ends up in after the native search refusal.
+                enableGoogleSearch = false,
+                enableWebSearchTool = prefs.liveGoogleSearch,
+                proactiveVideo = prefs.liveProactiveVideo,
+                startOfSpeechSensitivity = GlassSessionService.START_SENSITIVITY,
+            )
+            Log.i("LiveToolProbe", "start: model=${prefs.liveModelId} proactiveVideo=${prefs.liveProactiveVideo}")
+            val report = runCatching {
+                LiveSelfTest(wireLogger = { dir, msg -> msg.chunked(3_500).forEach { Log.d("LiveWire", "$dir $it") } })
+                    .toolCallProbe(base) { step ->
+                        Log.i("LiveToolProbe", "[${if (step.ok) "CALL" else "NONE"}] ${step.name} (${step.millis}ms) -> ${step.detail}")
+                    }
+            }
+            Log.i(
+                "LiveToolProbe",
+                report.fold(
+                    onSuccess = { r -> "done: ${r.steps.count { it.ok }}/${r.steps.size} attempts produced a tool call" },
+                    onFailure = { e -> "failed: ${e.message ?: e.javaClass.simpleName}" },
+                ),
+            )
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshTimelineAndSnapshots()
         refreshBondedAndUi()
+        // A service that was started from the background (glasses appearing) runs without the
+        // microphone type; a start command sent while the app is visible lets it pick that up.
+        if (SessionStateHolder.state.value.connected) {
+            sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
+        }
     }
 
     private fun requestNeededPermissions() {
@@ -111,6 +278,7 @@ class MainActivity : ComponentActivity() {
                 add(Manifest.permission.POST_NOTIFICATIONS)
                 add(Manifest.permission.NEARBY_WIFI_DEVICES)
             }
+            add(Manifest.permission.RECORD_AUDIO)
         }.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -128,6 +296,7 @@ class MainActivity : ComponentActivity() {
         SessionStateHolder.update {
             it.copy(
                 timelineEntries = db.listRecent(),
+                timelineSessions = db.listSessions(),
                 snapshotFiles = snaps,
                 isQuietMode = prefs.quietMode,
                 wakeWordEnabled = prefs.wakeWordEnabled,
@@ -137,6 +306,34 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshBondedAndUi() {
         prefsVersion.value++
+    }
+
+    private fun runGeminiSelfTest() {
+        if (apiTestRunning.value) return
+        apiTestRunning.value = true
+        apiTestReport.value = null
+        lifecycleScope.launch {
+            val report = runCatching {
+                LiveSelfTest().run(
+                    apiKey = prefs.apiKey,
+                    liveModelId = prefs.liveModelId,
+                    translateModelId = prefs.translateModelId,
+                    translateTargetLang = prefs.translateTargetLang,
+                    voiceName = prefs.voiceName,
+                    systemInstruction = GlassSessionService.DEFAULT_SYSTEM_INSTRUCTION,
+                    enableGoogleSearch = prefs.liveGoogleSearch,
+                    proactiveVideo = prefs.liveProactiveVideo,
+                    startOfSpeechSensitivity = GlassSessionService.START_SENSITIVITY,
+                )
+            }
+            val text = report.fold(
+                onSuccess = { r -> (if (r.ok) "모두 통과\n\n" else "문제 발견\n\n") + r.format() },
+                onFailure = { e -> "테스트 실행 오류: ${e.message ?: e.javaClass.simpleName}" },
+            )
+            Log.i("LiveSelfTest", text.replace("\n", " | "))
+            apiTestReport.value = text
+            apiTestRunning.value = false
+        }
     }
 
     private fun sendServiceAction(action: String, extras: Intent.() -> Unit = {}) {
@@ -165,9 +362,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val bonded = remember(version) { GlassSessionService.bondedDevices(this) }
-        val filteredEntries = remember(session.timelineEntries, searchQuery) {
-            if (searchQuery.isBlank()) session.timelineEntries
-            else OpenLensApplication.instance.timelineDb.listRecent(searchQuery)
+        val filteredSessions = remember(session.timelineSessions, searchQuery) {
+            if (searchQuery.isBlank()) session.timelineSessions
+            else OpenLensApplication.instance.timelineDb.listSessions(searchQuery)
         }
 
         Box(
@@ -229,6 +426,7 @@ class MainActivity : ComponentActivity() {
                                 isLiveVisionOn = session.isLiveVisionOn,
                                 isQuietMode = prefs.quietMode,
                                 statusLine = session.statusLine,
+                                sessionTurns = session.currentSessionTurns,
                                 lastUserTranscript = session.lastUserTranscript,
                                 lastAssistantTranscript = session.lastAssistantTranscript,
                                 lastSnapshotInfo = session.lastSnapshotInfo,
@@ -261,11 +459,20 @@ class MainActivity : ComponentActivity() {
                         )
 
                         "timeline" -> TimelineScreen(
-                            entries = filteredEntries,
+                            sessions = filteredSessions,
+                            loadSessionEntries = { sid ->
+                                OpenLensApplication.instance.timelineDb.listBySession(sid)
+                            },
                             searchQuery = searchQuery,
                             onSearchChange = { searchQuery = it },
-                            onDeleteEntry = { id ->
-                                OpenLensApplication.instance.timelineDb.deleteById(id)
+                            onContinueSession = { sid ->
+                                sendServiceAction(GlassSessionService.ACTION_CONTINUE_SESSION) {
+                                    putExtra(GlassSessionService.EXTRA_SESSION_ID, sid)
+                                }
+                                selectedTab = "live"
+                            },
+                            onDeleteSession = { sid ->
+                                OpenLensApplication.instance.timelineDb.deleteSession(sid)
                                 refreshTimelineAndSnapshots()
                             }
                         )
@@ -297,6 +504,7 @@ class MainActivity : ComponentActivity() {
                                 autoWakeOnConnect = prefs.autoWakeOnConnect,
                                 hasApiKey = prefs.apiKey.isNotBlank(),
                                 hasManualTicket = prefs.manualTicketJson.isNotBlank(),
+                                hasAutoTicketProvider = GlassSessionService.hasAutoTicketProvider(),
                                 liveModelId = prefs.liveModelId,
                                 translateModelId = prefs.translateModelId,
                                 voiceName = prefs.voiceName,
@@ -307,7 +515,57 @@ class MainActivity : ComponentActivity() {
                                 remapDouble = prefs.remapAiDouble,
                                 remapWakeWord = prefs.remapWakeWord,
                                 authStatusText = session.authStatusText,
+                                liveGoogleSearch = prefs.liveGoogleSearch,
+                                liveProactiveVideo = prefs.liveProactiveVideo,
+                                echoSuppressionEnabled = prefs.echoSuppressionEnabled,
+                                liveVisionGlassesMic = prefs.liveVisionGlassesMic,
+                                answerDetail = prefs.answerDetail,
+                                speechPace = prefs.speechPace,
+                                snapshotRetentionDays = prefs.snapshotRetentionDays,
+                                apiTestRunning = apiTestRunning.value,
+                                apiTestReport = apiTestReport.value,
                             ),
+                            onRunApiTest = { runGeminiSelfTest() },
+                            onDismissApiTest = { apiTestReport.value = null; prefsVersion.value++ },
+                            onToggleGoogleSearch = { enabled ->
+                                prefs.liveGoogleSearch = enabled
+                                prefsVersion.value++
+                            },
+                            onToggleProactiveVideo = { enabled ->
+                                prefs.liveProactiveVideo = enabled
+                                prefsVersion.value++
+                            },
+                            onToggleEchoSuppression = { enabled ->
+                                prefs.echoSuppressionEnabled = enabled
+                                prefsVersion.value++
+                            },
+                            onToggleLiveVisionGlassesMic = { enabled ->
+                                prefs.liveVisionGlassesMic = enabled
+                                prefsVersion.value++
+                            },
+                            onCycleAnswerDetail = {
+                                prefs.answerDetail = when (prefs.answerDetail) {
+                                    "brief" -> "normal"
+                                    "normal" -> "detailed"
+                                    else -> "brief"
+                                }
+                                prefsVersion.value++
+                            },
+                            onCycleSpeechPace = {
+                                prefs.speechPace = when (prefs.speechPace) {
+                                    "normal" -> "fast"
+                                    "fast" -> "very_fast"
+                                    else -> "normal"
+                                }
+                                prefsVersion.value++
+                            },
+                            onCycleSnapshotRetention = {
+                                val steps = listOf(1, 7, 30, 0)
+                                // Nothing is deleted here: the sweep runs when a conversation ends, so
+                                // cycling through "1 day" on the way to another value is harmless.
+                                prefs.snapshotRetentionDays = steps[(steps.indexOf(prefs.snapshotRetentionDays) + 1) % steps.size]
+                                prefsVersion.value++
+                            },
                             onSelectDevice = { dev: ScannedGlass ->
                                 prefs.savedDeviceMac = dev.mac
                                 prefs.savedDeviceName = dev.name
@@ -321,20 +579,38 @@ class MainActivity : ComponentActivity() {
                                 sendServiceAction(GlassSessionService.ACTION_DISCONNECT)
                             },
                             onRegisterCompanion = {
-                                associator.requestAssociation(
-                                    activity = this@MainActivity,
-                                    onIntentSenderReady = { sender ->
-                                        companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                                    },
-                                    onAssociated = { mac ->
-                                        prefs.savedDeviceMac = mac
-                                        prefsVersion.value++
-                                        Toast.makeText(this@MainActivity, "자동 기동 등록 완료: $mac", Toast.LENGTH_SHORT).show()
-                                    },
-                                    onError = { msg ->
-                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                                )
+                                if (prefs.savedDeviceMac.isBlank()) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "먼저 아래 목록에서 안경을 선택하세요",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else if (associator.isAssociated(prefs.savedDeviceMac)) {
+                                    // Re-requesting creates duplicate associations; just (re)start observing.
+                                    val ok = associator.startObserving(prefs.savedDeviceMac)
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (ok) "이미 등록됨 · 자동 감지 켜짐" else "이미 등록됨 · 감지 시작 실패",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    associator.requestAssociation(
+                                        activity = this@MainActivity,
+                                        savedMac = prefs.savedDeviceMac,
+                                        savedName = prefs.savedDeviceName,
+                                        onIntentSenderReady = { sender ->
+                                            companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                                        },
+                                        onAssociated = { mac ->
+                                            prefs.savedDeviceMac = mac
+                                            prefsVersion.value++
+                                            Toast.makeText(this@MainActivity, "자동 기동 등록 완료: $mac", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onError = { msg ->
+                                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                }
                             },
                             onAuthenticateNow = {
                                 sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)

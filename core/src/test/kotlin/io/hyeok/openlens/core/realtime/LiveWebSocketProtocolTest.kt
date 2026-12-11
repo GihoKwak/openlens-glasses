@@ -48,7 +48,10 @@ class LiveWebSocketProtocolTest {
         val gen = setup.o("generationConfig")
         assertEquals(listOf("AUDIO"), gen.getValue("responseModalities").jsonArray.map { it.jsonPrimitive.content })
         assertEquals("VoiceA", gen.o("speechConfig").o("voiceConfig").o("prebuiltVoiceConfig").s("voiceName"))
-        assertEquals("LOW", gen.o("thinkingConfig").s("thinkingLevel"))
+        // Default leaves thinking to the server (MINIMAL): LOW and above stopped tool calls arriving.
+        assertFalse("thinkingConfig" in gen)
+        val explicit = json(LiveWebSocketProtocol.setupMessage(live.copy(thinkingLevel = "MINIMAL"))).o("setup").o("generationConfig")
+        assertEquals("MINIMAL", explicit.o("thinkingConfig").s("thinkingLevel"))
         assertFalse("translationConfig" in gen)
         assertEquals("You are a helpful assistant.", setup.o("systemInstruction").getValue("parts").jsonArray[0].jsonObject.s("text"))
         assertEquals(JsonObject(emptyMap()), setup.o("inputAudioTranscription"))
@@ -60,7 +63,7 @@ class LiveWebSocketProtocolTest {
         assertEquals(
             listOf(
                 "capture_snapshot", "start_live_vision", "stop_live_vision", "start_navigation", "save_note",
-                "add_calendar_event", "take_photo", "start_video", "trigger_ha_webhook",
+                "add_calendar_event", "take_photo", "keep_snapshot", "start_video", "trigger_ha_webhook",
             ),
             declarations.map { it.s("name") },
         )
@@ -68,6 +71,26 @@ class LiveWebSocketProtocolTest {
         assertEquals("OBJECT", nav.s("type"))
         assertEquals(listOf("destination"), nav.getValue("required").jsonArray.map { it.jsonPrimitive.content })
         assertFalse("parameters" in declarations.first { it.s("name") == "take_photo" })
+    }
+
+    @Test
+    fun `image can travel as ordered content or inside a function response`() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val content = json(LiveWebSocketProtocol.imageContentMessage(jpeg)).o("clientContent")
+        assertEquals("false", content.getValue("turnComplete").jsonPrimitive.content)
+        val part = content.getValue("turns").jsonArray[0].jsonObject.getValue("parts").jsonArray[0].jsonObject.o("inlineData")
+        assertEquals("image/jpeg", part.s("mimeType"))
+
+        val response = json(
+            LiveWebSocketProtocol.toolResponseMessage(
+                listOf(ToolResponse("call-1", "capture_snapshot", buildJsonObject { put("ok", true) }, imageJpeg = jpeg))
+            )
+        ).o("toolResponse").getValue("functionResponses").jsonArray[0].jsonObject
+        assertEquals("image/jpeg", response.getValue("parts").jsonArray[0].jsonObject.o("inlineData").s("mimeType"))
+        val plain = json(
+            LiveWebSocketProtocol.toolResponseMessage(listOf(ToolResponse("call-1", "save_note", buildJsonObject { put("ok", true) })))
+        ).o("toolResponse").getValue("functionResponses").jsonArray[0].jsonObject
+        assertFalse("parts" in plain)
     }
 
     @Test
@@ -98,14 +121,38 @@ class LiveWebSocketProtocolTest {
     }
 
     @Test
-    fun `realtime input media chunks`() {
+    fun `proactivity is sent only when proactive video is on and never for translate`() {
+        val on = json(LiveWebSocketProtocol.setupMessage(RealtimeConfig(apiKey = "k", proactiveVideo = true))).o("setup")
+        val p = on.o("proactivity")
+        assertTrue(p.getValue("proactiveAudio").jsonPrimitive.boolean)
+        assertTrue(p.getValue("proactiveVideo").jsonPrimitive.boolean)
+        assertFalse("proactivity" in json(LiveWebSocketProtocol.setupMessage(RealtimeConfig(apiKey = "k"))).o("setup"))
+        val tr = RealtimeConfig(apiKey = "k", translateMode = true, proactiveVideo = true)
+        assertFalse("proactivity" in json(LiveWebSocketProtocol.setupMessage(tr)).o("setup"))
+        val vad = json(LiveWebSocketProtocol.setupMessage(RealtimeConfig(apiKey = "k", startOfSpeechSensitivity = "START_SENSITIVITY_LOW"))).o("setup")
+        assertEquals("START_SENSITIVITY_LOW", vad.o("realtimeInputConfig").o("automaticActivityDetection").s("startOfSpeechSensitivity"))
+        val noSearch = json(LiveWebSocketProtocol.setupMessage(RealtimeConfig(apiKey = "k", enableGoogleSearch = false))).o("setup")
+        assertFalse("googleSearch" in noSearch.toString())
+        assertFalse("web_search" in noSearch.toString())
+
+        val bridged = json(
+            LiveWebSocketProtocol.setupMessage(
+                RealtimeConfig(apiKey = "k", enableGoogleSearch = false, enableWebSearchTool = true),
+            ),
+        ).o("setup")
+        assertFalse("googleSearch" in bridged.toString())
+        assertTrue("web_search" in bridged.toString())
+    }
+
+    @Test
+    fun `realtime input audio and video blobs`() {
         val pcm = ByteArray(640) { it.toByte() }
-        val audio = json(LiveWebSocketProtocol.audioMessage(pcm)).o("realtimeInput").getValue("mediaChunks").jsonArray.single().jsonObject
+        val audio = json(LiveWebSocketProtocol.audioMessage(pcm)).o("realtimeInput").o("audio")
         assertEquals("audio/pcm;rate=16000", audio.s("mimeType"))
         assertContentEquals(pcm, Base64Codec.decode(audio.s("data")))
 
         val jpeg = byteArrayOf(-1, -40, 1, 2, -1, -39)
-        val image = json(LiveWebSocketProtocol.imageMessage(jpeg)).o("realtimeInput").getValue("mediaChunks").jsonArray.single().jsonObject
+        val image = json(LiveWebSocketProtocol.imageMessage(jpeg)).o("realtimeInput").o("video")
         assertEquals("image/jpeg", image.s("mimeType"))
         assertContentEquals(jpeg, Base64Codec.decode(image.s("data")))
     }
@@ -201,6 +248,67 @@ class LiveWebSocketProtocolTest {
         assertEquals(
             listOf(RealtimeEvent.GoAway("10s")),
             LiveWebSocketProtocol.parseServerMessage("""{"goAway":{"timeLeft":"10s"}}"""),
+        )
+    }
+
+    @Test
+    fun `parses function calls embedded in model turn parts without duplicating top-level ones`() {
+        val embedded = LiveWebSocketProtocol.parseServerMessage(
+            """{"serverContent":{"modelTurn":{"parts":[{"functionCall":{"id":"fc-9","name":"take_photo","args":{}}}]}}}""",
+        )
+        assertEquals(listOf("take_photo"), assertIs<RealtimeEvent.ToolCall>(embedded.single()).calls.map { it.name })
+
+        val both = LiveWebSocketProtocol.parseServerMessage(
+            """{"serverContent":{"modelTurn":{"parts":[{"functionCall":{"id":"fc-9","name":"take_photo"}}]}},
+                "toolCall":{"functionCalls":[{"id":"fc-9","name":"take_photo"},{"id":"fc-10","name":"save_note"}]}}""",
+        )
+        assertEquals(listOf("fc-9", "fc-10"), assertIs<RealtimeEvent.ToolCall>(both.single()).calls.map { it.id })
+    }
+
+    @Test
+    fun `reports interaction status before turn complete`() {
+        val events = LiveWebSocketProtocol.parseServerMessage(
+            """{"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}""",
+        )
+        assertEquals(listOf(RealtimeEvent.InteractionStatus("IN_PROGRESS"), RealtimeEvent.TurnComplete), events)
+        assertTrue(assertIs<RealtimeEvent.InteractionStatus>(events.first()).inProgress)
+        assertFalse(RealtimeEvent.InteractionStatus("IDLE").inProgress)
+    }
+
+    @Test
+    fun `function behavior is stamped on every declaration only when configured`() {
+        fun decls(config: RealtimeConfig) = LiveWebSocketProtocol.setupJson(config).o("setup")
+            .getValue("tools").jsonArray.map { it.jsonObject }
+            .first { "functionDeclarations" in it }.getValue("functionDeclarations").jsonArray.map { it.jsonObject }
+
+        val plain = decls(live.copy(enableGoogleSearch = false))
+        assertTrue(plain.isNotEmpty() && plain.none { "behavior" in it })
+
+        val stamped = decls(live.copy(enableGoogleSearch = false, enableWebSearchTool = true, functionBehavior = "NON_BLOCKING"))
+        assertEquals(plain.size + 1, stamped.size)
+        assertTrue(stamped.all { it.s("behavior") == "NON_BLOCKING" })
+        assertEquals(plain.map { it.s("name") }, stamped.map { it.s("name") }.dropLast(1))
+    }
+
+    @Test
+    fun `wire log line masks media and drops pure audio messages`() {
+        val audio = Base64Codec.encode(ByteArray(120) { 7 })
+        assertNull(
+            LiveWebSocketProtocol.wireLogLine(
+                """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$audio"}}]}}}""",
+            ),
+        )
+        val mixed = LiveWebSocketProtocol.wireLogLine(
+            """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":"$audio"}}]},"turnComplete":true}}""",
+        )!!
+        assertFalse(audio in mixed)
+        assertTrue("<${audio.length} b64 chars>" in mixed && "turnComplete" in mixed)
+        val call = """{"toolCall":{"functionCalls":[{"id":"fc-1","name":"take_photo"}]}}"""
+        assertEquals(call, LiveWebSocketProtocol.wireLogLine(call))
+        assertEquals("not json", LiveWebSocketProtocol.wireLogLine("not json"))
+        assertEquals(
+            """{"realtimeInput":{"text":"hi"}}""",
+            LiveWebSocketProtocol.realtimeTextMessage("hi"),
         )
     }
 

@@ -48,20 +48,31 @@ data class ControlsUiState(
     val autoWakeOnConnect: Boolean = true,
     val hasApiKey: Boolean = false,
     val hasManualTicket: Boolean = false,
+    val hasAutoTicketProvider: Boolean = false,
     val liveModelId: String = "gemini-4-live",
     val translateModelId: String = "gemini-4-live-translate",
     val voiceName: String = "Puck",
     val translateLang: String = "ko",
     val haWebhookUrl: String = "",
     val remapSingleIdle: String = "START_VOICE_LIVE",
-    val remapSingleActive: String = "STOP_OR_INTERRUPT",
+    val remapSingleActive: String = "STOP_SESSION",
     val remapDouble: String = "CAPTURE_SNAPSHOT_AND_ASK",
     val remapWakeWord: String = "START_VOICE_LIVE",
     val authStatusText: String = "미확인",
+    val liveGoogleSearch: Boolean = true,
+    val liveProactiveVideo: Boolean = true,
+    val echoSuppressionEnabled: Boolean = true,
+    val liveVisionGlassesMic: Boolean = false,
+    val answerDetail: String = "normal",
+    val speechPace: String = "fast",
+    val snapshotRetentionDays: Int = 7,
+    val apiTestRunning: Boolean = false,
+    val apiTestReport: String? = null,
 )
 
 private val REMAP_CHOICES = listOf(
     "START_VOICE_LIVE" to "음성 Live 시작",
+    "STOP_SESSION" to "세션 즉시 종료 (권장)",
     "STOP_OR_INTERRUPT" to "말 끊기 / 종료",
     "CAPTURE_SNAPSHOT_AND_ASK" to "스냅샷 찍고 질문 듣기",
     "CAPTURE_SNAPSHOT_DESCRIBE" to "스냅샷 즉시 자동 설명",
@@ -90,6 +101,15 @@ fun ControlsScreen(
     onSaveModels: (live: String, translate: String, voice: String, lang: String) -> Unit,
     onSaveHaWebhook: (url: String, token: String) -> Unit,
     onChangeRemap: (slot: String, actionKey: String) -> Unit,
+    onRunApiTest: () -> Unit = {},
+    onDismissApiTest: () -> Unit = {},
+    onToggleGoogleSearch: (Boolean) -> Unit = {},
+    onToggleProactiveVideo: (Boolean) -> Unit = {},
+    onToggleEchoSuppression: (Boolean) -> Unit = {},
+    onToggleLiveVisionGlassesMic: (Boolean) -> Unit = {},
+    onCycleAnswerDetail: () -> Unit = {},
+    onCycleSpeechPace: () -> Unit = {},
+    onCycleSnapshotRetention: () -> Unit = {},
 ) {
     val c = LocalOpenLensColors.current
     var showApiKeyDialog by remember { mutableStateOf(false) }
@@ -169,6 +189,15 @@ fun ControlsScreen(
             )
             IosDivider()
             IosActionRow(
+                title = "Gemini 연결 테스트",
+                subtitle = if (ui.apiTestRunning) "키 확인 → Live 대화 → 통역 모델 확인 중..."
+                else "안경 없이 API 키·모델·Live 응답을 확인",
+                trailingValue = if (ui.apiTestRunning) "진행 중" else "실행",
+                trailingColor = c.tintBlue,
+                onClick = { if (!ui.apiTestRunning) onRunApiTest() }
+            )
+            IosDivider()
+            IosActionRow(
                 title = "모델 · 음성 · 통역 언어",
                 subtitle = "${ui.liveModelId} / ${ui.translateModelId} (${ui.voiceName}, →${ui.translateLang})",
                 trailingValue = "편집",
@@ -179,11 +208,15 @@ fun ControlsScreen(
             IosActionRow(
                 title = "BLE 오프라인 티켓 (TicketProvider)",
                 subtitle = "상태: ${ui.authStatusText}",
-                trailingValue = if (ui.hasManualTicket) "주입됨" else "붙여넣기",
-                trailingColor = if (ui.hasManualTicket) c.tintGreen else c.tintBlue,
+                trailingValue = when {
+                    ui.hasAutoTicketProvider -> "자동 갱신"
+                    ui.hasManualTicket -> "주입됨"
+                    else -> "붙여넣기"
+                },
+                trailingColor = if (ui.hasAutoTicketProvider || ui.hasManualTicket) c.tintGreen else c.tintBlue,
                 onClick = { showTicketDialog = true }
             )
-            if (ui.connected && ui.hasManualTicket) {
+            if (ui.connected && (ui.hasManualTicket || ui.hasAutoTicketProvider)) {
                 IosDivider()
                 IosActionRow(
                     title = "지금 BLE 인증 핸드셰이크 실행",
@@ -205,6 +238,66 @@ fun ControlsScreen(
                 subtitle = "도서관·지하철 등에서 텍스트 타임라인·자막 전용",
                 checked = ui.quietMode,
                 onCheckedChange = onToggleQuietMode
+            )
+            IosDivider()
+            IosToggleRow(
+                title = "스피커 에코 차단 (자동 마이크 뮤트)",
+                subtitle = "AI가 말하는 동안 안경 마이크 입력을 무음 처리해 자가 끼어들기 방지",
+                checked = ui.echoSuppressionEnabled,
+                onCheckedChange = onToggleEchoSuppression
+            )
+            IosDivider()
+            IosToggleRow(
+                title = "연속 시야에서 안경 마이크 사용",
+                subtitle = "끄면 실시간 영상 + 폰 마이크. 켜면 영상 대신 몇 초 간격 스냅샷을 쓰고 촬영 때마다 마이크가 약 2초 멈춤",
+                checked = ui.liveVisionGlassesMic,
+                onCheckedChange = onToggleLiveVisionGlassesMic
+            )
+            IosDivider()
+            IosActionRow(
+                title = "답변 길이",
+                subtitle = "간결 1-2문장 · 보통 2-4문장 · 자세히 4-7문장 · 다음 세션부터 적용",
+                trailingValue = when (ui.answerDetail) {
+                    "brief" -> "간결"
+                    "detailed" -> "자세히"
+                    else -> "보통"
+                },
+                trailingColor = c.tintBlue,
+                onClick = onCycleAnswerDetail
+            )
+            IosDivider()
+            IosActionRow(
+                title = "말 속도",
+                subtitle = "AI에게 더 빠르게 말하도록 지시 · 다음 세션부터 적용",
+                trailingValue = when (ui.speechPace) {
+                    "normal" -> "보통"
+                    "very_fast" -> "아주 빠르게"
+                    else -> "빠르게"
+                },
+                trailingColor = c.tintBlue,
+                onClick = onCycleSpeechPace
+            )
+            IosDivider()
+            IosActionRow(
+                title = "스냅샷 자동 삭제",
+                subtitle = "AI가 보려고 찍은 사진을 기간이 지나면 삭제(대화가 끝날 때 정리) · 메모로 저장했거나 \"이 사진 보관해 줘\"로 갤러리에 옮긴 사진은 유지",
+                trailingValue = if (ui.snapshotRetentionDays <= 0) "삭제 안 함" else "${ui.snapshotRetentionDays}일 뒤",
+                trailingColor = c.tintBlue,
+                onClick = onCycleSnapshotRetention
+            )
+            IosDivider()
+            IosToggleRow(
+                title = "Live에서 Google 검색 사용",
+                subtitle = "유료 티어는 네이티브 검색, 무료 티어는 web_search(Google 검색 브리지)로 자동 전환",
+                checked = ui.liveGoogleSearch,
+                onCheckedChange = onToggleGoogleSearch
+            )
+            IosDivider()
+            IosToggleRow(
+                title = "능동 응답 (proactive audio·video)",
+                subtitle = "카메라에 보이는 것에 AI가 먼저 말을 걸 수 있음 · gemini-4-live 전용",
+                checked = ui.liveProactiveVideo,
+                onCheckedChange = onToggleProactiveVideo
             )
             IosDivider()
             IosActionRow(
@@ -271,6 +364,26 @@ fun ControlsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDevicePicker = false }) { Text("닫기") }
+            }
+        )
+    }
+
+    ui.apiTestReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = onDismissApiTest,
+            title = { Text("Gemini 연결 테스트 결과") },
+            text = {
+                Text(
+                    report,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissApiTest) { Text("닫기") }
+            },
+            dismissButton = {
+                TextButton(onClick = { onDismissApiTest(); onRunApiTest() }) { Text("다시 실행") }
             }
         )
     }

@@ -19,11 +19,21 @@ import okio.ByteString
 /**
  * [RealtimeProvider] over an OkHttp WebSocket speaking [LiveWebSocketProtocol]. One session at a time;
  * [connect] replaces any previous session. Events from superseded sockets are dropped.
+ *
+ * The server rejects a stream whose first message is not `setup` (close 1007). Media sent while the
+ * socket is still opening is therefore held in a bounded queue and flushed, in order, right after
+ * `setupComplete` arrives, so audio captured during the handshake is not lost.
  */
 class OkHttpLiveProvider(
     private val client: OkHttpClient = defaultClient(),
     private val endpoint: String = LiveWebSocketProtocol.ENDPOINT,
     private val setupTimeoutMs: Long = 15_000,
+    /**
+     * Diagnostics only: receives ("tx"|"rx", message) for the setup message and every server message
+     * that is not pure model audio, with base64 media replaced by its length. Never sees the API key
+     * (that travels in the URL, not in a message).
+     */
+    private val wireLogger: ((direction: String, message: String) -> Unit)? = null,
 ) : RealtimeProvider {
     private val _events = MutableSharedFlow<RealtimeEvent>(extraBufferCapacity = 512)
     override val events: SharedFlow<RealtimeEvent> = _events.asSharedFlow()
@@ -31,14 +41,25 @@ class OkHttpLiveProvider(
     private val lock = Any()
     private var socket: WebSocket? = null
     private var generation = 0
+    /** True once the current socket received `setupComplete`; until then sends are queued. */
+    private var setupDone = false
+    private val pending = ArrayDeque<String>()
 
-    val isConnected: Boolean get() = synchronized(lock) { socket != null }
+    /** True only when the session is set up and messages go straight to the server. */
+    val isConnected: Boolean get() = synchronized(lock) { socket != null && setupDone }
+
+    /** True while a socket exists, including the setup handshake. */
+    val isOpenOrOpening: Boolean get() = synchronized(lock) { socket != null }
 
     override suspend fun connect(config: RealtimeConfig) {
-        disconnect()
+        // Silently replace any prior socket so a retry/reconnect never emits a stale Closed(1000)
+        // that could tear down the newly opening session.
+        disconnectInternal(emitClosed = false)
         val ready = CompletableDeferred<Unit>()
         val request = Request.Builder().url(LiveWebSocketProtocol.url(config.apiKey, endpoint)).build()
         val ws = synchronized(lock) {
+            setupDone = false
+            pending.clear()
             client.newWebSocket(request, Listener(++generation, config, ready)).also { socket = it }
         }
         try {
@@ -48,6 +69,8 @@ class OkHttpLiveProvider(
                 if (socket === ws) {
                     socket = null
                     generation++
+                    setupDone = false
+                    pending.clear()
                 }
             }
             ws.cancel()
@@ -57,19 +80,38 @@ class OkHttpLiveProvider(
 
     override fun sendAudioPcm16k(pcm: ByteArray) = send(LiveWebSocketProtocol.audioMessage(pcm))
     override fun sendImageJpeg(jpeg: ByteArray) = send(LiveWebSocketProtocol.imageMessage(jpeg))
+    override fun sendImageContent(jpeg: ByteArray, text: String?, turnComplete: Boolean) =
+        send(LiveWebSocketProtocol.imageContentMessage(jpeg, text, turnComplete))
     override fun sendToolResponse(responses: List<ToolResponse>) = send(LiveWebSocketProtocol.toolResponseMessage(responses))
     override fun sendTextPrompt(text: String) = send(LiveWebSocketProtocol.textMessage(text))
 
+    /** Text injected into the realtime stream (`realtimeInput.text`), the same path live audio takes. */
+    fun sendRealtimeText(text: String) = send(LiveWebSocketProtocol.realtimeTextMessage(text))
+
     override fun disconnect() {
+        disconnectInternal(emitClosed = true)
+    }
+
+    private fun disconnectInternal(emitClosed: Boolean) {
         val ws = synchronized(lock) {
             generation++
+            setupDone = false
+            pending.clear()
             socket.also { socket = null }
         } ?: return
         ws.close(NORMAL_CLOSURE, "client disconnect")
-        _events.tryEmit(RealtimeEvent.Closed(NORMAL_CLOSURE, "client disconnect"))
+        if (emitClosed) {
+            _events.tryEmit(RealtimeEvent.Closed(NORMAL_CLOSURE, "client disconnect"))
+        }
     }
 
-    private fun send(text: String): Boolean = synchronized(lock) { socket }?.send(text) ?: false
+    private fun send(text: String): Boolean = synchronized(lock) {
+        val ws = socket ?: return false
+        if (setupDone) return ws.send(text)
+        pending.addLast(text)
+        while (pending.size > MAX_PENDING) pending.removeFirst()
+        true
+    }
 
     private inner class Listener(
         private val gen: Int,
@@ -83,27 +125,44 @@ class OkHttpLiveProvider(
             if (!_events.tryEmit(event)) runBlocking { _events.emit(event) }
         }
 
-        private fun release(ws: WebSocket) = synchronized(lock) {
+        /** Releases [ws] if it is still the active socket. Returns true only if it had completed setup. */
+        private fun releaseAfterSetup(ws: WebSocket): Boolean = synchronized(lock) {
             if (socket === ws) {
+                val wasReady = setupDone
                 socket = null
                 generation++
-                true
+                setupDone = false
+                pending.clear()
+                wasReady
             } else {
                 false
             }
         }
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            webSocket.send(LiveWebSocketProtocol.setupMessage(config))
+            val setup = LiveWebSocketProtocol.setupMessage(config)
+            wireLogger?.let { log -> runCatching { log("tx", setup) } }
+            webSocket.send(setup)
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
+        override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
 
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(bytes.utf8())
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(webSocket, bytes.utf8())
 
-        private fun handle(text: String) {
+        private fun handle(webSocket: WebSocket, text: String) {
+            wireLogger?.let { log ->
+                runCatching { LiveWebSocketProtocol.wireLogLine(text)?.let { log("rx", it) } }
+            }
             val parsed = LiveWebSocketProtocol.parseServerMessage(text)
-            if (parsed.any { it is RealtimeEvent.SetupComplete }) ready.complete(Unit)
+            if (parsed.any { it is RealtimeEvent.SetupComplete }) {
+                synchronized(lock) {
+                    if (socket === webSocket && gen == generation) {
+                        setupDone = true
+                        while (pending.isNotEmpty()) webSocket.send(pending.removeFirst())
+                    }
+                }
+                ready.complete(Unit)
+            }
             if (current) parsed.forEach(::emit)
         }
 
@@ -113,17 +172,21 @@ class OkHttpLiveProvider(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             ready.completeExceptionally(IOException("Live socket closed before setup: $code $reason"))
-            if (release(webSocket)) emit(RealtimeEvent.Closed(code, reason))
+            // Pre-setup closure is delivered directly via connect() throwing IOException; emitting
+            // Closed on the shared flow as well raced with fallback retries and killed them.
+            if (releaseAfterSetup(webSocket)) emit(RealtimeEvent.Closed(code, reason))
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             ready.completeExceptionally(t)
-            if (release(webSocket)) emit(RealtimeEvent.Error(t.message ?: t.toString(), t))
+            if (releaseAfterSetup(webSocket)) emit(RealtimeEvent.Error(t.message ?: t.toString(), t))
         }
     }
 
     companion object {
         private const val NORMAL_CLOSURE = 1000
+        /** ~5 s of 20 ms audio frames; older queued frames are dropped first. */
+        private const val MAX_PENDING = 250
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .readTimeout(0, TimeUnit.MILLISECONDS)

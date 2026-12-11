@@ -2,10 +2,19 @@ package io.hyeok.openlens.android.service
 
 import io.hyeok.openlens.android.ble.ScannedGlass
 import io.hyeok.openlens.android.data.TimelineEntry
+import io.hyeok.openlens.android.data.TimelineSessionSummary
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+
+data class LiveChatTurn(
+    val id: String,
+    val userText: String,
+    val assistantText: String,
+    val snapshotPath: String? = null,
+    val toolBadges: List<String> = emptyList(),
+)
 
 data class AppSessionUiState(
     val connected: Boolean = false,
@@ -21,13 +30,18 @@ data class AppSessionUiState(
     val wakeWordEnabled: Boolean = true,
     val statusLine: String = "안경이 켜지면 자동으로 연결됩니다",
     val authStatusText: String = "미확인",
+    val currentSessionId: String = "",
+    val currentSessionTurns: List<LiveChatTurn> = emptyList(),
     val lastUserTranscript: String = "",
     val lastAssistantTranscript: String = "",
     val lastSnapshotInfo: String? = null,
     val glassesMediaCountLabel: String = "연결 후 조회",
+    /** Whether the glasses are an A2DP output right now; `null` until first checked. */
+    val audioLinkConnected: Boolean? = null,
     val scannedDevices: List<ScannedGlass> = emptyList(),
     val isScanning: Boolean = false,
     val timelineEntries: List<TimelineEntry> = emptyList(),
+    val timelineSessions: List<TimelineSessionSummary> = emptyList(),
     val snapshotFiles: List<File> = emptyList(),
 )
 

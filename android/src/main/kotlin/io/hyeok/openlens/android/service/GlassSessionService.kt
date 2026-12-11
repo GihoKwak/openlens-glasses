@@ -6,11 +6,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.SystemClock
+import android.provider.MediaStore
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -19,6 +27,10 @@ import androidx.core.content.ContextCompat
 import io.hyeok.openlens.MainActivity
 import io.hyeok.openlens.OpenLensApplication
 import io.hyeok.openlens.R
+import io.hyeok.openlens.BuildConfig
+import io.hyeok.openlens.android.audio.FallbackMicRoute
+import io.hyeok.openlens.android.audio.LocalMicStreamer
+import io.hyeok.openlens.android.audio.MicDebugRecorder
 import io.hyeok.openlens.android.audio.OpusBleDecoder
 import io.hyeok.openlens.android.audio.PcmAudioPlayer
 import io.hyeok.openlens.android.audio.SoundCue
@@ -29,13 +41,21 @@ import io.hyeok.openlens.android.ble.ScannedGlass
 import io.hyeok.openlens.android.data.SecurePreferences
 import io.hyeok.openlens.android.data.TimelineDatabase
 import io.hyeok.openlens.android.data.TimelineEntry
+import io.hyeok.openlens.android.network.RtspFrameGrabber
 import io.hyeok.openlens.android.network.RtspNetworkBinder
+import io.hyeok.openlens.android.network.RtspP2pConnector
 import io.hyeok.openlens.android.tools.PhoneActionExecutor
 import io.hyeok.openlens.core.auth.AuthHandshakePlanner
 import io.hyeok.openlens.core.auth.AuthOutcome
 import io.hyeok.openlens.core.auth.ManualTicketProvider
+import io.hyeok.openlens.core.auth.TicketProvider
+import io.hyeok.openlens.core.auth.TicketProviderFactory
+import java.util.ServiceLoader
+import io.hyeok.openlens.core.protocol.BleFrame
+import io.hyeok.openlens.core.protocol.Cmd
 import io.hyeok.openlens.core.protocol.GlassesCommands
 import io.hyeok.openlens.core.protocol.GlassesEvent
+import io.hyeok.openlens.core.protocol.GlassesEvents
 import io.hyeok.openlens.core.protocol.SnapshotAssembler
 import io.hyeok.openlens.core.protocol.VoiceState
 import io.hyeok.openlens.core.realtime.OkHttpLiveProvider
@@ -61,11 +81,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.io.File
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 
 /**
@@ -91,15 +118,27 @@ class GlassSessionService : Service() {
     private lateinit var bleClient: BleGlassesClient
     private lateinit var liveProvider: OkHttpLiveProvider
     private lateinit var opusDecoder: OpusBleDecoder
+    private lateinit var localMic: LocalMicStreamer
     private lateinit var pcmPlayer: PcmAudioPlayer
     private lateinit var cuePlayer: SoundCuePlayer
     private lateinit var rtspBinder: RtspNetworkBinder
+    private lateinit var rtspP2pConnector: RtspP2pConnector
+    private lateinit var rtspGrabber: RtspFrameGrabber
     private lateinit var phoneActions: PhoneActionExecutor
     private val snapshotAssembler = SnapshotAssembler()
 
-    private val playbackQueue = Channel<ByteArray>(capacity = 256)
+    // Unbounded: the model streams audio faster than real time; a bounded queue with trySend
+    // silently dropped the tail of long answers.
+    private val playbackQueue = Channel<ByteArray>(Channel.UNLIMITED)
+    private var micRecorder: MicDebugRecorder? = null
     private var playbackJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var rtspHeartbeatJob: Job? = null
+    private var bleVisionLoopJob: Job? = null
+    private var rtspBootWatchdogJob: Job? = null
+    private var rtspP2pJob: Job? = null
+    private var micUpgradeWatchdogJob: Job? = null
+    private var snapshotResumeWatchdogJob: Job? = null
     private var silenceTimerJob: Job? = null
     private var liveConnectJob: Job? = null
 
@@ -107,10 +146,94 @@ class GlassSessionService : Service() {
     @Volatile private var activeMac: String = ""
     @Volatile private var activeName: String = ""
     @Volatile private var wasEverConnected: Boolean = false
+    /** Whether the firmware auth gate is currently open (reset on every new connection). */
+    @Volatile private var gatePassed: Boolean = false
+    /** True once an auth attempt this connection ended in rejection/expiry/error. */
+    @Volatile private var lastAuthFailed: Boolean = false
+    /** Whether an auth handshake has run (at least started) on the current connection. */
+    @Volatile private var authAttempted: Boolean = false
+    /** BLE LE link encryption status from `0x73 [26, 00/01]`; null until observed. */
+    @Volatile private var bleLinkEncrypted: Boolean? = null
+    @Volatile private var bleEncryptWaiter: CompletableDeferred<Boolean>? = null
+    @Volatile private var isRepairingBond: Boolean = false
+    @Volatile private var bleBondRepairAttempted: Boolean = false
+    @Volatile private var pendingMigrateOldBindId: String? = null
+    private val authMutex = Mutex()
     @Volatile private var isScanning: Boolean = false
     @Volatile private var snapshotFastMode: Boolean = false
     @Volatile private var pendingSnapshot: PendingSnapshot? = null
     @Volatile private var pendingToolSnapshot: CompletableDeferred<ByteArray>? = null
+    /** Timestamp when we last sent `0x41 [02,01,07,01]` so its `0x73 [03,01]` echo is not misread as a stop press. */
+    @Volatile private var lastContinuousStartSentMs: Long = 0L
+    @Volatile private var continuousMicActive: Boolean = false
+    @Volatile private var pendingContinuousUpgrade: Boolean = false
+    @Volatile private var pausedMicForCamera: Boolean = false
+    @Volatile private var retriedSnapAfterBusy7: Boolean = false
+    @Volatile private var retriedRtspAfterBusy7: Boolean = false
+    @Volatile private var rtspFallbackChannelTried: Boolean = false
+    @Volatile private var bleVisionSnapWaiter: CompletableDeferred<Unit>? = null
+    @Volatile private var modelSpeakingActive: Boolean = false
+    @Volatile private var echoMuteUntilMs: Long = 0L
+    @Volatile private var lastAudioFrameMs: Long = 0L
+    @Volatile private var continuousBleSnapPending: Boolean = false
+    @Volatile private var rtspBootAcked: Boolean = false
+    @Volatile private var p2pConnected: Boolean = false
+    @Volatile private var rtspStreamingActive: Boolean = false
+    @Volatile private var firstLiveVisionFramePending: Boolean = false
+    @Volatile private var rtspRetryCount: Int = 0
+    @Volatile private var lastInteractionStatus: String = ""
+    /** True while the RTSP stream's own audio track is the session microphone. */
+    @Volatile private var rtspMicActive: Boolean = false
+    @Volatile private var debugOpusFrames: Long = 0
+    @Volatile private var micResumeSentAtMs: Long = 0L
+    @Volatile private var snapshotReadyAtMs: Long = 0L
+    @Volatile private var snapshotMicFramesAtReady: Long = 0L
+    @Volatile private var lastUserVoiceMs: Long = 0L
+    private var loudMicFrames: Int = 0
+    @Volatile private var lastVisionFrameMs: Long = 0L
+    @Volatile private var classicCheckJob: Job? = null
+    private val classicLock = Any()
+    @Volatile private var rtspExitMicRetries: Int = 0
+    private val micResumeMutex = Mutex()
+    /** Until then a capture-done notification belongs to an abandoned loop frame, not a button press. */
+    @Volatile private var orphanSnapshotUntilMs: Long = 0L
+    @Volatile private var visionFrameRequest: CompletableDeferred<ByteArray>? = null
+    @Volatile private var visionWifiStarted: Boolean = false
+    private var throughputResetJob: Job? = null
+    /** Wall-clock end of the thumbnail transfer in flight (0 = none); chunks outside it are strays. */
+    @Volatile private var snapshotTransferUntilMs: Long = 0L
+    @Volatile private var snapshotCaptureRetried = false
+    @Volatile private var snapshotFailedAtMs: Long = 0L
+    /** When the retry of a failed capture went out; Long.MAX_VALUE while it is still scheduled. */
+    @Volatile private var snapshotRetrySentAtMs: Long = 0L
+    /** Last snapshot shown to the model in this conversation (what "keep this photo" refers to). */
+    @Volatile private var lastSessionSnapshotPath: String? = null
+    @Volatile private var lastUserInputAtMs: Long = 0L
+    /** Bumped by every chunk request and by the end of a transfer; lets a stall check see progress. */
+    @Volatile private var snapshotChunkSeq: Int = 0
+    /** Whether the foreground service currently holds the `microphone` type (see [ensureForeground]). */
+    @Volatile private var fgsMicrophoneType = false
+    @Volatile private var lastToolSnapshotAtMs: Long = 0L
+    /**
+     * Per-call slot through which a glasses tool hands back an image for its own function response
+     * (see snapshotDelivery). It rides in the coroutine context so concurrent tool calls cannot mix.
+     */
+    private class ToolImageSlot : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<ToolImageSlot>
+        @Volatile var image: ByteArray? = null
+    }
+    private val classicEnableSentAt = ArrayDeque<Long>()
+    /** Most recent RTSP frame (JPEG) and when it arrived; lets `capture_snapshot` answer during live vision. */
+    @Volatile private var lastRtspFrame: ByteArray? = null
+    @Volatile private var lastRtspFrameAtMs: Long = 0L
+    /** Bumped per grabber start so a superseded mic-decision wait exits. */
+    @Volatile private var rtspGrabGen: Int = 0
+    @Volatile private var lastRtspUrl: String? = null
+    private val rtspStartLock = Any()
+    @Volatile private var liveSessionGen: Int = 0
+    @Volatile private var currentSessionId: String = ""
+    @Volatile private var pendingResumeContext: String? = null
+    private val sessionTurns = mutableListOf<LiveChatTurn>()
 
     private val turnUserBuf = StringBuilder()
     private val turnAssistantBuf = StringBuilder()
@@ -122,14 +245,32 @@ class GlassSessionService : Service() {
         val app = application as OpenLensApplication
         prefs = app.prefs
         timelineDb = app.timelineDb
+        runCatching {
+            getSystemService(AudioManager::class.java)?.registerAudioDeviceCallback(audioDeviceCallback, null)
+        }
 
         bleClient = BleGlassesClient(this, scope)
         val httpClient = OkHttpLiveProvider.defaultClient()
-        liveProvider = OkHttpLiveProvider(client = httpClient)
+        liveProvider = OkHttpLiveProvider(
+            client = httpClient,
+            // Debug builds log every non-audio Live message (media payloads masked) so a missing
+            // tool call can be told apart from one the parser dropped.
+            wireLogger = if (BuildConfig.DEBUG) {
+                { dir, msg -> msg.chunked(3_500).forEach { Log.d("LiveWire", "$dir $it") } }
+            } else {
+                null
+            },
+        )
         opusDecoder = OpusBleDecoder()
+        localMic = LocalMicStreamer(this)
         pcmPlayer = PcmAudioPlayer().apply { quietMode = prefs.quietMode }
         cuePlayer = SoundCuePlayer().apply { quietMode = prefs.quietMode }
         rtspBinder = RtspNetworkBinder(this)
+        rtspP2pConnector = RtspP2pConnector(this, scope)
+        rtspGrabber = RtspFrameGrabber(this)
+        if (BuildConfig.DEBUG) {
+            micRecorder = MicDebugRecorder(File(getExternalFilesDir(null) ?: filesDir, "debug"))
+        }
         phoneActions = PhoneActionExecutor(
             context = this,
             prefs = prefs,
@@ -144,9 +285,35 @@ class GlassSessionService : Service() {
         observeBleEvents()
         observeLiveEvents()
         refreshLocalStoresInUi()
+        if (BuildConfig.DEBUG) {
+            ContextCompat.registerReceiver(
+                this, debugReceiver, android.content.IntentFilter("io.hyeok.openlens.DEBUG"),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * Debug builds only: `adb shell am broadcast -a io.hyeok.openlens.DEBUG --es action toggle_session`
+     * (or `--es say <text_with_underscores>`) drives the service without opening the activity, so
+     * behaviour of a service that was started from the background can be tested as it really is.
+     */
+    private val debugReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val action = when (intent.getStringExtra("action")) {
+                "toggle_session" -> ACTION_TOGGLE_SESSION
+                "toggle_vision" -> ACTION_TOGGLE_VISION
+                "snapshot" -> ACTION_CAPTURE_SNAPSHOT
+                else -> null
+            }
+            if (action != null) onStartCommand(Intent(action), 0, 0)
+            intent.getStringExtra("say")?.let { raw ->
+                onStartCommand(Intent(ACTION_DEBUG_SAY).putExtra(EXTRA_DEBUG_TEXT, raw.replace('_', ' ')), 0, 0)
+            }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForeground(SessionStateHolder.state.value.statusLine)
@@ -169,7 +336,15 @@ class GlassSessionService : Service() {
 
             ACTION_STOP_IF_DEVICE -> {
                 val mac = intent.getStringExtra(EXTRA_MAC)?.uppercase().orEmpty()
-                if (mac.isBlank() || activeMac.equals(mac, ignoreCase = true)) {
+                val sameDevice = mac.isBlank() || activeMac.equals(mac, ignoreCase = true)
+                if (isRepairingBond) {
+                    Log.i(TAG, "Ignoring STOP_IF_DEVICE($mac): BLE bond repair in progress")
+                } else if (sameDevice && bleClient.connectionState.value == BleConnectionState.READY) {
+                    // One transport (BR/EDR or LE) dropping is not the glasses powering off; if they
+                    // really went away, the GATT link reports DISCONNECTED and we stop then.
+                    Log.i(TAG, "Ignoring STOP_IF_DEVICE($mac): GATT link still ready")
+                    requestClassicAudioCheck("Classic link dropped", CLASSIC_DROP_CHECK_MS)
+                } else if (sameDevice) {
                     disconnectAndStop("안경이 꺼져 자동 대기 모드로 전환했습니다")
                 }
             }
@@ -191,6 +366,19 @@ class GlassSessionService : Service() {
 
             ACTION_AUTHENTICATE -> {
                 scope.launch { runAuthHandshake() }
+            }
+
+            ACTION_MIGRATE_USER_BIND -> {
+                val oldId = intent.getStringExtra(EXTRA_OLD_BIND_ID)?.trim().orEmpty()
+                if (oldId.isNotEmpty()) {
+                    pendingMigrateOldBindId = oldId
+                    if (bleClient.connectionState.value == BleConnectionState.READY) {
+                        scope.launch { runAuthHandshake() }
+                    } else {
+                        val mac = prefs.savedDeviceMac.uppercase()
+                        if (mac.isNotBlank()) connectToDevice(mac)
+                    }
+                }
             }
 
             ACTION_TOGGLE_SESSION -> {
@@ -231,6 +419,13 @@ class GlassSessionService : Service() {
                 scope.launch { askAboutExistingSnapshot(path) }
             }
 
+            ACTION_CONTINUE_SESSION -> {
+                val sid = intent.getStringExtra(EXTRA_SESSION_ID)?.trim().orEmpty()
+                if (sid.isNotEmpty()) {
+                    scope.launch { continueExistingSession(sid) }
+                }
+            }
+
             ACTION_REFRESH_MEDIA -> {
                 scope.launch {
                     if (bleClient.connectionState.value == BleConnectionState.READY) {
@@ -249,6 +444,36 @@ class GlassSessionService : Service() {
                 }
             }
 
+            ACTION_DEBUG_SAY -> {
+                // Debug builds only: put a typed question into the running Live session, as if spoken.
+                val text = intent.getStringExtra(EXTRA_DEBUG_TEXT).orEmpty()
+                if (BuildConfig.DEBUG && text.isNotBlank()) {
+                    lastUserInputAtMs = System.currentTimeMillis()
+                    val sent = liveProvider.sendRealtimeText(text)
+                    Log.i(TAG, "DEBUG SAY sent=$sent state=$sessionState delivery=${prefs.snapshotDelivery}: $text")
+                }
+            }
+
+            ACTION_DEBUG_BLE -> {
+                // Debug builds only: send one documented frame ("41 0201070 1" = cmd + payload hex) and
+                // report how many microphone (Opus) frames arrive in the following seconds.
+                val hex = intent.getStringExtra(EXTRA_DEBUG_HEX).orEmpty().filter { it.isLetterOrDigit() }
+                if (BuildConfig.DEBUG && hex.length >= 2 && hex.length % 2 == 0) {
+                    scope.launch {
+                        val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                        val frame = BleFrame(bytes[0].toInt() and 0xFF, bytes.copyOfRange(1, bytes.size))
+                        val before = debugOpusFrames
+                        val sent = bleClient.sendFrame(frame)
+                        Log.i(TAG, "DEBUG TX cmd=0x%02x payload=%s sent=%s state=%s".format(
+                            frame.cmd, hex.substring(2), sent, sessionState))
+                        repeat(3) { i ->
+                            delay(1_000L)
+                            Log.i(TAG, "DEBUG mic frames ${i + 1}s after TX: ${debugOpusFrames - before}")
+                        }
+                    }
+                }
+            }
+
             ACTION_REFRESH_CONFIG -> {
                 pcmPlayer.quietMode = prefs.quietMode
                 cuePlayer.quietMode = prefs.quietMode
@@ -263,17 +488,31 @@ class GlassSessionService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (BuildConfig.DEBUG) runCatching { unregisterReceiver(debugReceiver) }
+        runCatching {
+            getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        }
         runCatching { bleClient.stopScan() }
         runCatching { bleClient.disconnect() }
         runCatching { liveProvider.disconnect() }
         runCatching { opusDecoder.stop() }
+        runCatching { localMic.stop() }
         runCatching { pcmPlayer.release() }
+        runCatching { rtspGrabber.stop() }
+        runCatching { rtspP2pConnector.disconnect() }
         runCatching { rtspBinder.disconnect() }
         playbackQueue.close()
         scope.cancel()
     }
 
     private fun connectToDevice(mac: String) {
+        val bleState = bleClient.connectionState.value
+        if (activeMac.equals(mac, ignoreCase = true) && bleState != BleConnectionState.DISCONNECTED) {
+            // CDM presence, the ACL receiver and the UI can all ask at once; reopening a live link
+            // is what used to wedge the GATT client until the glasses were re-paired.
+            Log.i(TAG, "connectToDevice($mac) ignored: already $bleState")
+            return
+        }
         if (isScanning) {
             bleClient.stopScan()
             isScanning = false
@@ -281,6 +520,12 @@ class GlassSessionService : Service() {
         activeMac = mac
         activeName = prefs.savedDeviceName.ifBlank { mac }
         wasEverConnected = false
+        gatePassed = false
+        lastAuthFailed = false
+        authAttempted = false
+        bleLinkEncrypted = null
+        bleEncryptWaiter?.cancel()
+        bleEncryptWaiter = null
         SessionStateHolder.update {
             it.copy(
                 connecting = true,
@@ -296,6 +541,14 @@ class GlassSessionService : Service() {
     }
 
     private fun observeBleState() {
+        scope.launch {
+            bleClient.lastError.collect { err ->
+                if (err != null) {
+                    Log.w(TAG, "BLE error: $err")
+                    SessionStateHolder.update { it.copy(statusLine = "안경 연결 실패: $err") }
+                }
+            }
+        }
         scope.launch {
             bleClient.scannedDevices.collect { list ->
                 SessionStateHolder.update { it.copy(scannedDevices = list) }
@@ -322,8 +575,16 @@ class GlassSessionService : Service() {
                         onBleReady()
                     }
                     BleConnectionState.DISCONNECTED -> {
+                        synchronized(classicLock) { classicCheckJob?.cancel() }
+                        SessionStateHolder.update { it.copy(audioLinkConnected = null) }
                         val shouldShutDown = wasEverConnected
+                        gatePassed = false
+                        authAttempted = false
+                        bleLinkEncrypted = null
+                        bleEncryptWaiter?.cancel()
+                        bleEncryptWaiter = null
                         stopRealtimeInternal(sendBleEnd = false)
+                        rtspP2pConnector.disconnect()
                         rtspBinder.disconnect()
                         SessionStateHolder.update {
                             it.copy(
@@ -338,7 +599,7 @@ class GlassSessionService : Service() {
                                 }
                             )
                         }
-                        if (shouldShutDown && !isScanning) {
+                        if (shouldShutDown && !isScanning && !isRepairingBond) {
                             stopServiceCleanly()
                         }
                     }
@@ -355,40 +616,438 @@ class GlassSessionService : Service() {
         delay(80)
         bleClient.sendFrame(GlassesCommands.mediaCountQuery())
         delay(80)
+
+        val bondState = bleClient.currentBondState()
+        if (bondState == BluetoothDevice.BOND_NONE) {
+            val encrypted = ensureBleLinkEncrypted()
+            Log.i(TAG, "onBleReady: bleLinkEncrypted=$bleLinkEncrypted ensured=$encrypted bondState=$bondState")
+        } else {
+            // Already bonded (BR/EDR + LE dual bond saved): skip the 5.5s 0x69 poll and go straight
+            // to 0x72+0x71 auth (<0.6s). If the 0x41 probe still returns 0x03, runAuthHandshakeLocked()
+            // automatically repairs the bond.
+            Log.i(TAG, "onBleReady: bondState=$bondState bleLinkEncrypted=$bleLinkEncrypted — proceeding directly to auth")
+        }
+
         bleClient.sendFrame(GlassesCommands.wakeWordQuery())
 
-        if (prefs.manualTicketJson.isNotBlank()) {
+        if (hasAutoTicketProvider() || prefs.manualTicketJson.isNotBlank()) {
             delay(100)
             runAuthHandshake()
         } else {
-            SessionStateHolder.update { it.copy(authStatusText = "티켓 미설정 (게이트 개방 시 바로 사용)") }
+            SessionStateHolder.update {
+                it.copy(authStatusText = "티켓 미설정 — AI 기능을 쓰려면 티켓이 필요합니다")
+            }
         }
     }
 
-    private suspend fun runAuthHandshake() {
-        val raw = prefs.manualTicketJson.trim()
-        if (raw.isEmpty()) {
-            SessionStateHolder.update { it.copy(authStatusText = "티켓 미설정") }
-            return
+    /**
+     * Ensures the BLE LE link is encrypted (`0x73 [26, 01]`).
+     * On dual-mode glasses paired via Android Settings (BR/EDR only), the BLE LE link starts
+     * unencrypted (`0x73 [26, 00]`) and firmware rejects `0x41`/`0x44`/`0x45` with 1-byte `0x03`
+     * even after RSA `0x72` succeeds. Triggers either native `createBond(TRANSPORT_LE)` (when
+     * unbonded) or firmware-initiated SMP encryption (`0x69 [02, 02, 00]`).
+     */
+    private suspend fun ensureBleLinkEncrypted(): Boolean {
+        // Give the glasses a brief window to push their initial `0x73 [26, 00/01]` frame.
+        if (bleLinkEncrypted == null) {
+            repeat(6) {
+                if (bleLinkEncrypted != null) return@repeat
+                delay(75)
+            }
         }
-        val provider = runCatching { ManualTicketProvider.from(raw) }.getOrElse { e ->
-            SessionStateHolder.update { it.copy(authStatusText = "티켓 형식 오류: ${e.message}") }
-            return
+        if (bleLinkEncrypted == true) return true
+
+        val queryReply = bleClient.exchange(GlassesCommands.linkSecurityQuery(), Cmd.LINK_SECURITY)
+        Log.i(TAG, "BLE 0x69 query reply: ${queryReply?.payload?.joinToString("") { "%02x".format(it) }}")
+        if (bleLinkEncrypted == true) return true
+
+        val bondState = bleClient.currentBondState()
+        val waiter = CompletableDeferred<Boolean>()
+        bleEncryptWaiter = waiter
+
+        if (bondState == BluetoothDevice.BOND_NONE) {
+            Log.i(TAG, "BLE link unencrypted (bondState=NONE) — requesting createBond(TRANSPORT_LE)")
+            SessionStateHolder.update { it.copy(statusLine = "안경 BLE 보안 페어링 중 (팝업이 뜨면 페어링을 눌러주세요)...") }
+            val started = bleClient.requestLeBond()
+            Log.i(TAG, "createBond(TRANSPORT_LE) started=$started")
+            if (started) {
+                val ok = withTimeoutOrNull(18_000L) { waiter.await() } == true
+                if (ok || bleLinkEncrypted == true) {
+                    if (bleEncryptWaiter === waiter) bleEncryptWaiter = null
+                    return true
+                }
+            }
         }
-        SessionStateHolder.update { it.copy(authStatusText = "인증 중...") }
+
+        // Either Classic BR/EDR is already bonded (LE LTK missing) or native LE bonding didn't finish:
+        // ask firmware to initiate BLE SMP pairing/encryption via `0x69 [02, 02, 00]`.
+        Log.i(TAG, "BLE link unencrypted (bondState=$bondState) — sending firmware 0x69 [02,02,00]")
+        SessionStateHolder.update { it.copy(statusLine = "안경 BLE 암호화 요청 중 (0x69)...") }
+        val startReply = bleClient.exchange(GlassesCommands.requestLinkSecurity(), Cmd.LINK_SECURITY)
+        Log.i(TAG, "BLE 0x69 start reply: ${startReply?.payload?.joinToString("") { "%02x".format(it) }}")
+
+        // If 0x69 got no reply at all (null), don't waste 10s polling on firmware that ignores 0x69.
+        val waitMs = if (startReply != null) 10_000L else 1_500L
+        val ok = withTimeoutOrNull(waitMs) {
+            if (startReply != null) {
+                val pollJob = scope.launch {
+                    repeat(5) {
+                        delay(1_500L)
+                        if (bleLinkEncrypted == true) return@launch
+                        val st = bleClient.exchange(GlassesCommands.linkSecurityQuery(), Cmd.LINK_SECURITY)
+                        Log.i(TAG, "BLE 0x69 poll reply: ${st?.payload?.joinToString("") { "%02x".format(it) }}")
+                    }
+                }
+                try {
+                    waiter.await()
+                } finally {
+                    pollJob.cancel()
+                }
+            } else {
+                waiter.await()
+            }
+        } == true
+
+        if (bleEncryptWaiter === waiter) bleEncryptWaiter = null
+        return ok || bleLinkEncrypted == true
+    }
+
+    /**
+     * Repairs a Classic BR/EDR-only Android bond (where `0x73 [26, 00]` stays unencrypted and
+     * `0x41` returns `0x03` even after `0x72` passes) by removing the old bond, reconnecting GATT,
+     * and triggering `createBond(TRANSPORT_LE)` so CTKD encrypts both BLE and Classic audio.
+     */
+    private suspend fun repairBleBondForEncryption(mac: String) {
+        if (mac.isBlank() || isRepairingBond) return
+        isRepairingBond = true
+        try {
+            Log.i(TAG, "Starting BLE-first CTKD bond repair for $mac")
+            SessionStateHolder.update {
+                it.copy(
+                    statusLine = "BLE 암호화 재페어링 중 (기존 Classic 본드 정리)...",
+                    authStatusText = "BLE 암호화 재페어링 진행 중..."
+                )
+            }
+            bleClient.disconnect()
+            delay(400L)
+
+            val removed = bleClient.removeBond(mac)
+            val unbonded = if (removed) {
+                bleClient.waitForBondState(mac, BluetoothDevice.BOND_NONE, timeoutMs = 6_000L)
+            } else {
+                bleClient.currentBondState(mac) == BluetoothDevice.BOND_NONE
+            }
+            Log.i(TAG, "BLE bond repair removeBond=$removed unbonded=$unbonded state=${bleClient.currentBondState(mac)}")
+
+            if (!unbonded) {
+                SessionStateHolder.update {
+                    it.copy(
+                        statusLine = "안드로이드 블루투스 설정에서 안경 등록 해제 후 앱에서 다시 연결해 주세요",
+                        authStatusText = "BLE 미암호화 (0x73 [26,00]) — 블루투스 설정에서 등록 해제 후 재연결 필요"
+                    )
+                }
+                // Reconnect GATT anyway so basic battery/status still works
+                bleClient.connect(mac, autoConnect = false)
+                return
+            }
+
+            // Give Android BT stack & glasses Classic ACL time to drop cleanly before BLE-first reconnect
+            delay(1_800L)
+            SessionStateHolder.update { it.copy(statusLine = "BLE 우선 재연결 및 암호화 페어링 중...") }
+            bleClient.connect(mac, autoConnect = false)
+        } finally {
+            // Keep isRepairingBond true until reconnect kicks off; clear after short grace window
+            scope.launch {
+                delay(4_000L)
+                isRepairingBond = false
+            }
+        }
+    }
+
+    private suspend fun runAuthHandshake() = authMutex.withLock { runAuthHandshakeLocked() }
+
+    private suspend fun runAuthHandshakeLocked() {
+        authAttempted = true
+        val autoProvider: TicketProvider? = loadExternalTicketProvider()
+        val usingAuto = autoProvider != null
+        val provider: TicketProvider = autoProvider ?: run {
+            val raw = prefs.manualTicketJson.trim()
+            if (raw.isEmpty()) {
+                SessionStateHolder.update { it.copy(authStatusText = "티켓 미설정") }
+                return
+            }
+            runCatching { ManualTicketProvider.from(raw) }.getOrElse { e ->
+                SessionStateHolder.update { it.copy(authStatusText = "티켓 형식 오류: ${e.message}") }
+                return
+            }
+        }
+        SessionStateHolder.update {
+            it.copy(authStatusText = if (usingAuto) "자동 티켓 확인 및 인증 중..." else "인증 중...")
+        }
         val offsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
-        val planner = AuthHandshakePlanner(language = 0x0D, localOffsetSeconds = offsetSec, restoreLocalTime = true)
+        // Probe gate immediately after 0x72 (before any local-time 0x40 restore) so we can verify
+        // whether 0x41 is actually unlocked right after 0x72 [02, 01].
+        val planner = AuthHandshakePlanner(language = 0x0D, localOffsetSeconds = offsetSec, restoreLocalTime = false)
         val outcome = planner.execute(bleClient, provider) { System.currentTimeMillis() / 1000L }
-        val text = when (outcome) {
-            AuthOutcome.Passed -> "인증 완료 (Mode 2)"
-            AuthOutcome.Rejected -> "인증 거부됨"
-            AuthOutcome.NoTicket -> "티켓 없음"
-            is AuthOutcome.Expired -> "티켓 만료됨"
-            is AuthOutcome.Timeout -> "시간 초과 (${outcome.step.name})"
-            is AuthOutcome.ProtocolError -> "프로토콜 오류 (${outcome.detail})"
+        var bindBlockedByOtherApp = false
+        var bindTimedOut = false
+        if (outcome is AuthOutcome.Passed) {
+            // Complete user-bind verification (0x71) required by newer firmware after 0x72 passes.
+            // Without 0x71 [03] -> [03, 01] (verified), firmware rejects 0x41/0x44/0x45 with 1-byte 0x03.
+            val localBindId = prefs.glassesBindId
+            val oldMigrateId = pendingMigrateOldBindId
+            if (!oldMigrateId.isNullOrBlank()) {
+                pendingMigrateOldBindId = null
+                val oldCheck = bleClient.exchange(GlassesCommands.userBindVerify(oldMigrateId), Cmd.USER_BIND)
+                val oldCheckEv = oldCheck?.let { GlassesEvents.parse(it) as? GlassesEvent.UserBind }
+                Log.i(TAG, "UserBind migrate verify oldId: status=${oldCheckEv?.status} raw=${oldCheck?.payload?.joinToString("") { "%02x".format(it) }}")
+                if (oldCheckEv?.status == 0x01) {
+                    val clearFrame = bleClient.exchange(GlassesCommands.userBindClear(), Cmd.USER_BIND)
+                    Log.i(TAG, "UserBind migrate 0x71 clear: raw=${clearFrame?.payload?.joinToString("") { "%02x".format(it) }}")
+                }
+            }
+
+            val checkFrame = bleClient.exchange(GlassesCommands.userBindVerify(localBindId), Cmd.USER_BIND)
+            val checkEv = checkFrame?.let { GlassesEvents.parse(it) as? GlassesEvent.UserBind }
+            Log.i(TAG, "UserBind 0x71 check($localBindId): status=${checkEv?.status} raw=${checkFrame?.payload?.joinToString("") { "%02x".format(it) }}")
+
+            suspend fun runInteractiveBindWrite(): Boolean {
+                // Firmware requires a physical button press on the glasses (within ~20s) to confirm `0x71 [02]`.
+                SessionStateHolder.update {
+                    it.copy(
+                        statusLine = "안경 버튼을 1회 눌러 OpenLens 등록을 확인해 주세요 (20초 이내)",
+                        authStatusText = "안경 버튼 1회 확인 대기 중 (0x71)..."
+                    )
+                }
+                ensureForeground("안경 버튼을 1회 눌러 등록을 확인해 주세요")
+                val writeFrame = bleClient.exchange(
+                    GlassesCommands.userBindWrite(localBindId),
+                    Cmd.USER_BIND,
+                    timeoutMs = 25_000L,
+                )
+                val writeEv = writeFrame?.let { GlassesEvents.parse(it) as? GlassesEvent.UserBind }
+                Log.i(TAG, "UserBind 0x71 write($localBindId): id='${writeEv?.userId}' raw=${writeFrame?.payload?.joinToString("") { "%02x".format(it) }}")
+                if (writeEv != null && writeEv.userId == localBindId) {
+                    val recheck = bleClient.exchange(GlassesCommands.userBindVerify(localBindId), Cmd.USER_BIND)
+                    Log.i(TAG, "UserBind 0x71 recheck: raw=${recheck?.payload?.joinToString("") { "%02x".format(it) }}")
+                    SessionStateHolder.update {
+                        it.copy(statusLine = "안경 등록 및 인증 완료 · AI 버튼 1회로 시작")
+                    }
+                    ensureForeground("안경 연결됨 · 대기 중")
+                    return true
+                }
+                return false
+            }
+
+            if (checkEv?.status == 0x00) {
+                // Bound to a previous app/account ID — attempt clear (0x71 [04]); firmware rejects with 0400 unless previously verified.
+                val clearFrame = bleClient.exchange(GlassesCommands.userBindClear(), Cmd.USER_BIND)
+                val clearEv = clearFrame?.let { GlassesEvents.parse(it) as? GlassesEvent.UserBind }
+                Log.i(TAG, "UserBind 0x71 clear: status=${clearEv?.status} raw=${clearFrame?.payload?.joinToString("") { "%02x".format(it) }}")
+                if (clearEv?.status == 0x01) {
+                    if (!runInteractiveBindWrite()) bindTimedOut = true
+                } else {
+                    bindBlockedByOtherApp = true
+                }
+            } else if (checkEv?.status == 0x02) {
+                // Device is unbound — write our local binding ID (awaits 1x glasses button confirmation).
+                if (!runInteractiveBindWrite()) bindTimedOut = true
+            }
+
+            // Re-query wake-word state now that auth + bind are complete.
+            bleClient.sendFrame(GlassesCommands.wakeWordQuery())
+
+            val probePre = bleClient.exchange(GlassesCommands.cameraConfigQuery(), Cmd.CAMERA)
+            val probeHex = probePre?.payload?.joinToString("") { "%02x".format(it) }
+            Log.i(TAG, "Gate probe (pre-restore 0x41 [01,02]): $probeHex")
+            val isGateLocked03 = probePre != null && probePre.payload.size == 1 && (probePre.payload[0].toInt() and 0xFF) == 0x03
+            if (isGateLocked03) {
+                Log.w(TAG, "Gate STILL locked (0x03) immediately after 0x72+0x71! encrypted=$bleLinkEncrypted bondState=${bleClient.currentBondState()} bindBlocked=$bindBlockedByOtherApp bindTimedOut=$bindTimedOut")
+                if (bleLinkEncrypted == false &&
+                    bleClient.currentBondState() == BluetoothDevice.BOND_BONDED &&
+                    !bleBondRepairAttempted &&
+                    activeMac.isNotBlank()
+                ) {
+                    bleBondRepairAttempted = true
+                    val targetMac = activeMac
+                    scope.launch { repairBleBondForEncryption(targetMac) }
+                    return
+                }
+            } else if (probePre != null && probePre.payload.size > 1) {
+                // Gate is genuinely unlocked! Restore local clock (e.g. KST) and re-probe.
+                val nowSec = System.currentTimeMillis() / 1000L
+                if (offsetSec != 8 * 3600) {
+                    bleClient.exchange(GlassesCommands.timeSyncAt(nowSec, offsetSec, 0x0D), Cmd.TIME_SYNC)
+                    val probePost = bleClient.exchange(GlassesCommands.cameraConfigQuery(), Cmd.CAMERA)
+                    Log.i(TAG, "Gate probe (post-KST-restore 0x41 [01,02]): ${probePost?.payload?.joinToString("") { "%02x".format(it) }}")
+                }
+                // Persist max snapshot clarity tier (5 = Detailed) on the glasses so both physical
+                // AI button 2x and app snapshot requests capture readable high-resolution images.
+                val qReply = bleClient.exchange(
+                    GlassesCommands.setSnapshotQuality(),
+                    Cmd.CAMERA,
+                )
+                Log.i(TAG, "Set max snapshot quality 0x41 [02,0B,05,05]: ${qReply?.payload?.joinToString("") { "%02x".format(it) }}")
+            }
         }
-        Log.i(TAG, "Auth outcome: $outcome")
-        SessionStateHolder.update { it.copy(authStatusText = text) }
+        val text = when {
+            bindBlockedByOtherApp -> "다른 앱 바인딩 잠금(0x71) — 안경 초기화 또는 이전 바인딩 해제 필요"
+            bindTimedOut -> "안경 버튼 확인 시간 초과 — 제어 탭에서 '지금 인증'을 눌러 다시 시도하세요"
+            outcome == AuthOutcome.Passed -> if (usingAuto) "인증 및 바인딩 완료 (48시간 자동 갱신)" else "인증 및 바인딩 완료 (Mode 2)"
+            outcome == AuthOutcome.Rejected -> "인증 거부됨 — 티켓이 이 안경(MAC)의 것인지 확인하세요"
+            outcome == AuthOutcome.NoTicket -> if (usingAuto) "티켓 자동 발급 실패 — 네트워크 연결을 확인하세요" else "티켓 없음"
+            outcome is AuthOutcome.Expired -> "티켓 만료됨 — 새 티켓이 필요합니다 (48시간 유효)"
+            outcome is AuthOutcome.Timeout -> "시간 초과 (${outcome.step.name})"
+            outcome is AuthOutcome.ProtocolError -> "프로토콜 오류 (${outcome.detail})"
+            else -> "미확인"
+        }
+        gatePassed = outcome is AuthOutcome.Passed && !bindBlockedByOtherApp && !bindTimedOut
+        lastAuthFailed = bindBlockedByOtherApp || bindTimedOut ||
+            outcome is AuthOutcome.Rejected ||
+            outcome is AuthOutcome.Expired ||
+            outcome is AuthOutcome.ProtocolError
+        Log.i(TAG, "Auth outcome: $outcome (auto=$usingAuto)")
+        SessionStateHolder.update {
+            it.copy(
+                authStatusText = text,
+                statusLine = if (gatePassed && sessionState == SessionState.Idle) {
+                    "안경 연결됨 · AI 버튼 1회로 시작"
+                } else {
+                    it.statusLine
+                }
+            )
+        }
+        if (gatePassed && sessionState == SessionState.Idle) {
+            ensureForeground("안경 연결됨 · 대기 중")
+        }
+        if (gatePassed) {
+            synchronized(classicLock) { classicEnableSentAt.clear() }
+            requestClassicAudioCheck("auth passed", CLASSIC_AUTH_CHECK_MS)
+        }
+    }
+
+    /**
+     * Watches the glasses' A2DP output appear and disappear. It works without the auto-wake receiver
+     * and is what notices the Classic link going away while the GATT link stays up.
+     */
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (addedDevices.any(::isGlassesA2dp) && bleClient.connectionState.value == BleConnectionState.READY && gatePassed) {
+                publishAudioLink(linked = true)
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (removedDevices.any(::isGlassesA2dp)) {
+                requestClassicAudioCheck("A2DP output removed", CLASSIC_DROP_CHECK_MS)
+            }
+        }
+    }
+
+    private fun isGlassesA2dp(dev: AudioDeviceInfo): Boolean {
+        val mac = activeMac.ifBlank { prefs.savedDeviceMac }
+        return mac.length >= 5 && dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP &&
+            dev.address.takeLast(5).equals(mac.takeLast(5), ignoreCase = true)
+    }
+
+    /** True when Android currently lists these glasses as an A2DP output. */
+    private fun isGlassesAudioOutputPresent(): Boolean {
+        val am = getSystemService(AudioManager::class.java) ?: return false
+        return runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any(::isGlassesA2dp) }.getOrDefault(false)
+    }
+
+    private fun publishAudioLink(linked: Boolean, gaveUp: Boolean = false) {
+        SessionStateHolder.update {
+            it.copy(
+                audioLinkConnected = linked,
+                statusLine = when {
+                    sessionState != SessionState.Idle || !gatePassed -> it.statusLine
+                    linked -> "안경 연결됨 · AI 버튼 1회로 시작"
+                    gaveUp -> "안경 오디오(블루투스) 끊김 — 블루투스 설정에서 다시 연결하세요"
+                    else -> "안경 오디오(블루투스) 끊김 — 다시 연결하는 중"
+                }
+            )
+        }
+    }
+
+    /**
+     * Asks the glasses for their Classic Bluetooth state (`0x49 [01, 00]`). The glasses can drop the
+     * A2DP/HFP link on their own while BLE stays up (seen about a minute after power-on), which
+     * leaves the app "connected" with no speakers; [handleClassicBtState] turns the switch back on.
+     */
+    private fun requestClassicAudioCheck(reason: String, delayMs: Long) {
+        synchronized(classicLock) {
+            classicCheckJob?.cancel()
+            classicCheckJob = scope.launch {
+                delay(delayMs)
+                if (bleClient.connectionState.value != BleConnectionState.READY || !gatePassed) return@launch
+                Log.i(TAG, "Checking glasses Classic audio link ($reason)")
+                bleClient.sendFrame(GlassesCommands.classicBtQuery())
+            }
+        }
+    }
+
+    private fun handleClassicBtState(event: GlassesEvent.ClassicBtState) {
+        if (event.op == 0x02) {
+            // Switch-on acknowledged: Android reconnects the audio profiles within a few seconds.
+            requestClassicAudioCheck("after switch-on", CLASSIC_RECHECK_MS)
+            return
+        }
+        if (event.op != 0x01 || !gatePassed) return
+        val androidLinked = isGlassesAudioOutputPresent()
+        val glassesLinked = event.switchOn == true && event.connected == true
+        Log.i(TAG, "Glasses Classic BT: switchOn=${event.switchOn} connected=${event.connected} androidA2dp=$androidLinked")
+        if (androidLinked && glassesLinked) {
+            publishAudioLink(linked = true)
+            return
+        }
+        // 0 = just asked, wait; 1 = budget spent; 2 = send the switch-on now.
+        val decision = synchronized(classicLock) {
+            val now = SystemClock.elapsedRealtime()
+            while (classicEnableSentAt.isNotEmpty() && now - classicEnableSentAt.first() > CLASSIC_ENABLE_WINDOW_MS) {
+                classicEnableSentAt.removeFirst()
+            }
+            val last = classicEnableSentAt.lastOrNull()
+            when {
+                last != null && now - last < CLASSIC_ENABLE_MIN_GAP_MS -> 0
+                classicEnableSentAt.size >= CLASSIC_ENABLE_MAX -> 1
+                else -> {
+                    classicEnableSentAt.addLast(now)
+                    2
+                }
+            }
+        }
+        when (decision) {
+            0 -> {
+                publishAudioLink(androidLinked)
+                if (!androidLinked) requestClassicAudioCheck("waiting for reconnect", CLASSIC_ENABLE_MIN_GAP_MS)
+            }
+            1 -> {
+                Log.w(TAG, "Classic audio link not restored after $CLASSIC_ENABLE_MAX switch-on attempts; leaving it")
+                publishAudioLink(androidLinked, gaveUp = true)
+            }
+            else -> {
+                publishAudioLink(androidLinked)
+                Log.i(TAG, "Turning the glasses' Classic Bluetooth switch on (0x49 [02,01])")
+                scope.launch { bleClient.sendFrame(GlassesCommands.classicBtEnable()) }
+            }
+        }
+    }
+
+    private fun loadExternalTicketProvider(): TicketProvider? {
+        if (activeMac.isBlank()) return null
+        return runCatching {
+            val loader = ServiceLoader.load(TicketProviderFactory::class.java)
+            loader.firstNotNullOfOrNull { factory ->
+                factory.create(
+                    deviceMac = activeMac,
+                    cachedTicketJson = prefs.manualTicketJson.ifBlank { null },
+                    onSaveCache = { json -> prefs.manualTicketJson = json }
+                )
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed to load external TicketProviderFactory: ${it.message}")
+        }.getOrNull()
     }
 
     private fun observeBleEvents() {
@@ -413,18 +1072,140 @@ class GlassSessionService : Service() {
                     }
 
                     is GlassesEvent.MediaCount -> {
-                        val label = formatMediaCount(event.raw)
+                        val label = "가져오지 않은 미디어 ${event.total}개"
                         SessionStateHolder.update { it.copy(glassesMediaCountLabel = label) }
+                    }
+
+                    is GlassesEvent.ClassicBtState -> handleClassicBtState(event)
+
+                    is GlassesEvent.CameraResponse -> {
+                        val sub = event.actionSubCmd
+                        val status = event.actionStatus
+                        val busy = event.busyType
+                        Log.i(TAG, "BLE 0x41 reply: sub=0x${sub?.toString(16)} status=$status busy=$busy raw=${event.payload.joinToString("") { "%02x".format(it) }}")
+                        when (sub) {
+                            0x07 -> {
+                                if (event.isActionRejected) {
+                                    if (sessionState == SessionState.LiveVision && busy == 0x14) {
+                                        // Firmware holds the bus in RTSP mode (busy=20). The RTSP audio track
+                                        // normally covers voice; the local mic is only for streams without one.
+                                        if (rtspMicActive) {
+                                            Log.i(TAG, "Glasses BLE mic busy in RTSP (busy=20) — RTSP audio track already serves as mic")
+                                        } else {
+                                            Log.i(TAG, "Glasses mic busy in RTSP (busy=20) and no RTSP audio — starting fallback AudioRecord mic")
+                                            startFallbackLocalMicForRtsp()
+                                        }
+                                    } else {
+                                        pendingContinuousUpgrade = true
+                                        micResumeSentAtMs = 0L
+                                        Log.w(TAG, "Continuous AI voice (0x07) rejected (status=$status busy=$busy); will retry on DeviceVoiceEnded")
+                                        if ((busy == 0x14 || busy == 0x06) && rtspExitMicRetries < 3) {
+                                            // Transient: the glasses are still leaving RTSP mode (under 2.2 s
+                                            // after `0x15`) or finishing a capture (about 2.4 s). Ask again
+                                            // shortly instead of waiting for the watchdog.
+                                            rtspExitMicRetries++
+                                            scope.launch {
+                                                delay(900L)
+                                                if (!continuousMicActive && !pausedMicForCamera) {
+                                                    resumeContinuousMicAfterCamera(duringLiveVision = bleVisionLoopJob?.isActive == true)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    localMic.stop()
+                                    pcmPlayer.setCommunicationMode(false)
+                                    continuousMicActive = true
+                                    rtspExitMicRetries = 0
+                                    pendingContinuousUpgrade = false
+                                }
+                            }
+                            0x1A -> {
+                                if (event.isActionRejected && (pendingSnapshot != null || pendingToolSnapshot != null || continuousBleSnapPending)) {
+                                    Log.w(TAG, "In-chat snapshot (0x1A) rejected (busy=$busy) — pausing mic and retrying standard snapshot (0x06)")
+                                    scope.launch {
+                                        pauseContinuousMicForCamera()
+                                        bleClient.sendFrame(retrySnapshotFrame())
+                                    }
+                                }
+                            }
+                            0x06 -> {
+                                if (event.isActionRejected && busy == 0x07 && !retriedSnapAfterBusy7 &&
+                                    (pendingSnapshot != null || pendingToolSnapshot != null || continuousBleSnapPending)
+                                ) {
+                                    retriedSnapAfterBusy7 = true
+                                    Log.w(TAG, "Standard snapshot (0x06) hit busy=7 — pausing mic (0x0B) and retrying once")
+                                    scope.launch {
+                                        pauseContinuousMicForCamera(forceStop = true)
+                                        bleClient.sendFrame(retrySnapshotFrame())
+                                    }
+                                } else if (event.isActionRejected) {
+                                    // No photo is coming: end the tool call now instead of at its timeout.
+                                    Log.w(TAG, "Snapshot (0x06) rejected (busy=$busy)")
+                                    pendingToolSnapshot?.let { waiter ->
+                                        pendingToolSnapshot = null
+                                        waiter.complete(ByteArray(0))
+                                    }
+                                }
+                            }
+                            0x14 -> {
+                                if (event.isActionRejected && sessionState == SessionState.LiveVision) {
+                                    if (busy == 0x07 && !retriedRtspAfterBusy7) {
+                                        retriedRtspAfterBusy7 = true
+                                        Log.w(TAG, "RTSP (0x14) hit busy=7 — pausing mic (0x0B) and retrying P2P once")
+                                        scope.launch {
+                                            pauseContinuousMicForCamera(forceStop = true)
+                                            if (sessionState == SessionState.LiveVision) {
+                                                bleClient.sendFrame(GlassesCommands.startRtspP2p())
+                                            }
+                                        }
+                                    } else {
+                                        rtspBootAcked = true
+                                        rtspBootWatchdogJob?.cancel()
+                                        rtspP2pJob?.cancel()
+                                        startBleContinuousVisionFallback("RTSP 거절됨(code=${busy ?: status}) — BLE 연속 스냅샷(960×720)으로 전환")
+                                    }
+                                } else if (!event.isActionRejected && sessionState == SessionState.LiveVision) {
+                                    rtspBootAcked = true
+                                    startRtspHeartbeatLoop()
+                                }
+                            }
+                        }
                     }
 
                     is GlassesEvent.VoiceInvoke -> {
                         if (event.startListening) {
-                            dispatchTrigger(TriggerInput.AiButtonSingle)
+                            val sinceContinuous = System.currentTimeMillis() - lastContinuousStartSentMs
+                            if (sessionState != SessionState.Idle && sinceContinuous in 0..3_500L) {
+                                // Echo from our own `0x41 [02,01,07,01]`: mic is now open in continuous mode.
+                                Log.i(TAG, "Continuous AI mic confirmed by glasses (0x73 [03,01] after ${sinceContinuous}ms)")
+                                continuousMicActive = true
+                                pendingContinuousUpgrade = false
+                                bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.LISTENING))
+                            } else if (sessionState == SessionState.Idle && sinceContinuous in 0..3_500L) {
+                                // Late echo of a `0x07` sent just before the session ended: close the
+                                // microphone again instead of treating it as a button press.
+                                Log.i(TAG, "Ignoring late mic confirmation after session end (${sinceContinuous}ms)")
+                                bleClient.sendFrame(GlassesCommands.stopAiVoice())
+                            } else {
+                                dispatchTrigger(TriggerInput.AiButtonSingle)
+                            }
                         }
                     }
 
                     GlassesEvent.DeviceVoiceEnded -> {
-                        dispatchTrigger(TriggerInput.DeviceVoiceEnded)
+                        continuousMicActive = false
+                        if (sessionState != SessionState.Idle && !pausedMicForCamera && sessionState != SessionState.LiveVision) {
+                            Log.i(TAG, "DeviceVoiceEnded (0x73 [0A]) during $sessionState — upgrading to continuous AI voice")
+                            scope.launch {
+                                delay(150L)
+                                if (sessionState != SessionState.Idle && !pausedMicForCamera && sessionState != SessionState.LiveVision) {
+                                    dispatchTrigger(TriggerInput.DeviceVoiceEnded)
+                                }
+                            }
+                        } else if (pausedMicForCamera) {
+                            Log.i(TAG, "DeviceVoiceEnded (0x73 [0A]) ignored while camera/RTSP owns glasses bus")
+                        }
                     }
 
                     is GlassesEvent.AiInterrupted -> {
@@ -432,17 +1213,39 @@ class GlassSessionService : Service() {
                     }
 
                     is GlassesEvent.AudioFrame -> {
+                        debugOpusFrames++
+                        // Receiving an Opus stream proves the firmware gate is open.
+                        if (!gatePassed) {
+                            gatePassed = true
+                            lastAuthFailed = false
+                        }
+                        lastAudioFrameMs = System.currentTimeMillis()
                         if (sessionState != SessionState.Idle) {
                             resetSilenceTimer()
                             val pcm = opusDecoder.decodeFrame(event.opus)
+                            micRecorder?.onFrame(event.opus.size, pcm)
                             if (pcm != null && pcm.isNotEmpty()) {
-                                liveProvider.sendAudioPcm16k(pcm)
+                                // Open-ear speakers sit 2cm from the glasses mic with no hardware AEC on BLE 0x59.
+                                // Gate outbound PCM with silence while Gemini is speaking + A2DP tail so Gemini
+                                // never hears its own voice and self-interrupts.
+                                val nowMs = System.currentTimeMillis()
+                                val suppressEcho = prefs.echoSuppressionEnabled &&
+                                    (modelSpeakingActive || pcmPlayer.isAudible(tailMs = 750L) || nowMs < echoMuteUntilMs)
+                                val outbound = if (suppressEcho) ByteArray(pcm.size) else pcm
+                                liveProvider.sendAudioPcm16k(outbound)
+                                // Two loud 20 ms frames in a row count as the wearer talking; the BLE
+                                // vision loop keeps the camera (and its mic pause) away from that.
+                                if (!suppressEcho && pcmPeak16(pcm) >= USER_VOICE_PEAK) {
+                                    if (++loudMicFrames >= 2) lastUserVoiceMs = nowMs
+                                } else {
+                                    loudMicFrames = 0
+                                }
                             }
                         }
                     }
 
                     is GlassesEvent.SnapshotReady -> {
-                        handleSnapshotReady(event.fastMode)
+                        handleSnapshotReady(event)
                     }
 
                     is GlassesEvent.ThumbnailChunk -> {
@@ -450,26 +1253,73 @@ class GlassSessionService : Service() {
                     }
 
                     is GlassesEvent.SoftApStarted -> {
-                        SessionStateHolder.update {
-                            it.copy(statusLine = "연속 시야 SoftAP 연결 중 (${event.credentials.ssid})...")
-                        }
-                        scope.launch {
-                            val net = rtspBinder.connectSoftAp(event.credentials)
+                        rtspBootAcked = true
+                        rtspBootWatchdogJob?.cancel()
+                        startRtspHeartbeatLoop()
+                        if (rtspP2pJob?.isActive == true || p2pConnected) {
+                            // P2P mode (0x41 [02,01,14,01]) returns the same 47B Wi-Fi credentials frame;
+                            // do NOT open a SoftAP WifiNetworkSpecifier dialog—WifiP2pManager connects silently.
+                            Log.i(TAG, "Glasses Wi-Fi P2P ready (name=${event.credentials.ssid}) — WifiP2pManager connecting without popup")
                             SessionStateHolder.update {
-                                it.copy(
-                                    statusLine = if (net != null) {
-                                        "연속 시야 SoftAP 연결됨 (${event.credentials.ssid})"
-                                    } else {
-                                        "SoftAP 연결 시간 초과 — 단발 스냅샷으로 계속 대화 가능"
+                                it.copy(statusLine = "연속 시야(Wi-Fi Direct) 페어링 중...")
+                            }
+                        } else {
+                            SessionStateHolder.update {
+                                it.copy(statusLine = "연속 시야 SoftAP 연결 중 (${event.credentials.ssid})...")
+                            }
+                            scope.launch {
+                                val net = rtspBinder.connectSoftAp(event.credentials, timeoutMs = 15_000L)
+                                if (sessionState != SessionState.LiveVision) return@launch
+                                if (net != null) {
+                                    SessionStateHolder.update {
+                                        it.copy(statusLine = "SoftAP 연결됨 — RTSP 스트림 대기 중...")
                                     }
-                                )
+                                    val url = lastRtspUrl ?: waitForRtspIpOrDefault()
+                                    if (sessionState == SessionState.LiveVision) {
+                                        startRtspStreamIfIdle(url, useSoftApNetwork = true)
+                                    }
+                                } else {
+                                    startBleContinuousVisionFallback("SoftAP 연결 시간 초과 — BLE 연속 스냅샷(960×720)으로 전환")
+                                }
                             }
                         }
                     }
 
+                    is GlassesEvent.InitialState -> {
+                        val prev = bleLinkEncrypted
+                        bleLinkEncrypted = event.isBleEncrypted
+                        Log.i(TAG, "BLE link state 0x73 [26, %02x] (encrypted=${event.isBleEncrypted}, prev=$prev)".format(event.flag))
+                        if (event.isBleEncrypted) {
+                            bleEncryptWaiter?.complete(true)
+                            SessionStateHolder.update {
+                                it.copy(statusLine = "안경 연결됨 (BLE 암호화 완료) · AI 버튼 1회로 시작")
+                            }
+                            if (prev == false && authAttempted) {
+                                scope.launch {
+                                    delay(150)
+                                    bleClient.sendFrame(GlassesCommands.wakeWordQuery())
+                                    runAuthHandshake()
+                                }
+                            }
+                        }
+                    }
+
+                    is GlassesEvent.LinkSecurity -> {
+                        Log.i(TAG, "BLE 0x69 event: op=0x%02x status=0x%02x raw=%s".format(
+                            event.op,
+                            event.status,
+                            event.raw.joinToString("") { "%02x".format(it) },
+                        ))
+                    }
+
                     is GlassesEvent.WifiIp -> {
-                        Log.i(TAG, "Glasses Wi-Fi IP ready: ${event.rtspUrl}")
-                        SessionStateHolder.update { it.copy(statusLine = "RTSP 준비됨 (${event.rtspUrl})") }
+                        Log.i(TAG, "Glasses Wi-Fi IP ready: ${event.rtspUrl} (p2pConnected=$p2pConnected streaming=$rtspStreamingActive)")
+                        lastRtspUrl = event.rtspUrl
+                        if (sessionState == SessionState.LiveVision && (p2pConnected || rtspBinder.localNetwork != null)) {
+                            startRtspStreamIfIdle(event.rtspUrl, useSoftApNetwork = !p2pConnected)
+                        } else {
+                            SessionStateHolder.update { it.copy(statusLine = "RTSP IP 수신 (${event.rtspUrl})") }
+                        }
                     }
 
                     else -> Unit
@@ -478,43 +1328,241 @@ class GlassSessionService : Service() {
         }
     }
 
-    private suspend fun handleSnapshotReady(fastMode: Boolean) {
+    /**
+     * Experimental (off unless [SecurePreferences.bleBoostForSnapshot]): shortens the BLE connection
+     * interval for thumbnail transfers (35 ms -> 15 ms, a 57 KB image in 2.6 s instead of 4.3 s).
+     * Measured twice on firmware 1.00.06: when that update took effect in the middle of a transfer
+     * with the microphone stream running, the glasses stopped answering at that instant — once until
+     * the interval was put back 8 s later, once until the link supervision timeout dropped BLE and
+     * Classic together. If used at all it is requested before the capture, while the link is quiet,
+     * and held until the session ends.
+     */
+    private fun boostBleLinkForSnapshot() {
+        if (!prefs.bleBoostForSnapshot) return
+        bleClient.setHighThroughput(true)
+        throughputResetJob?.cancel()
+        throughputResetJob = scope.launch {
+            delay(12_000L)
+            relaxBleLinkIfIdle()
+        }
+    }
+
+    private fun relaxBleLinkIfIdle() {
+        if (sessionState == SessionState.Idle) bleClient.setHighThroughput(false)
+    }
+
+    /**
+     * `0x73 [02]` with zero chunks: the shutter ran but there is no image. Retry the capture once;
+     * after a second failure give up at once instead of letting the caller run into its timeout.
+     */
+    private fun handleSnapshotCaptureFailed(event: GlassesEvent.SnapshotReady) {
+        val now = System.currentTimeMillis()
+        // The firmware repeats the notice for a while. Repeats of the first failure must not count
+        // as the failure of the retry: a capture takes 2 s, so a notice that arrives while the retry
+        // is still scheduled, or within 1.2 s of sending it, still belongs to the first one.
+        if (snapshotCaptureRetried &&
+            (snapshotRetrySentAtMs == Long.MAX_VALUE || now - snapshotRetrySentAtMs < 1_200L)
+        ) {
+            return
+        }
+        if (!snapshotCaptureRetried && now - snapshotFailedAtMs < 1_500L) return
+        snapshotFailedAtMs = now
+        snapshotTransferUntilMs = 0L
+        snapshotAssembler.reset()
+        val loopOnly = continuousBleSnapPending && pendingSnapshot == null && pendingToolSnapshot == null
+        val wanted = pendingSnapshot != null || pendingToolSnapshot != null || continuousBleSnapPending
+        Log.w(
+            TAG,
+            "Glasses reported a failed capture (0x73 02${event.metadata.joinToString("") { "%02x".format(it) }}); wanted=$wanted retried=$snapshotCaptureRetried"
+        )
+        if (!wanted) return
+        if (loopOnly) {
+            // The vision loop simply takes its next frame; give the camera a moment to unlock first.
+            // A tool call waiting on this frame fails now rather than making the loop hammer the camera.
+            visionFrameRequest?.cancel()
+            visionFrameRequest = null
+            val waiter = bleVisionSnapWaiter
+            scope.launch {
+                delay(SNAPSHOT_RETRY_DELAY_MS)
+                waiter?.complete(Unit)
+            }
+            return
+        }
+        if (!snapshotCaptureRetried) {
+            snapshotCaptureRetried = true
+            snapshotRetrySentAtMs = Long.MAX_VALUE
+            scope.launch {
+                delay(SNAPSHOT_RETRY_DELAY_MS)
+                // A tool snapshot only exists inside a session; a button snapshot may also run idle.
+                val stillWanted = pendingSnapshot != null ||
+                    (pendingToolSnapshot != null && sessionState != SessionState.Idle)
+                if (bleClient.connectionState.value == BleConnectionState.READY && stillWanted) {
+                    Log.i(TAG, "Retrying the failed capture once")
+                    snapshotRetrySentAtMs = System.currentTimeMillis()
+                    if (pendingSnapshot != null) scheduleSnapshotResumeWatchdog()
+                    bleClient.sendFrame(retrySnapshotFrame())
+                } else {
+                    snapshotRetrySentAtMs = 0L
+                }
+            }
+            return
+        }
+        pendingToolSnapshot?.let { waiter ->
+            // The tool call reopens the microphone itself when it returns.
+            pendingToolSnapshot = null
+            waiter.complete(ByteArray(0))
+        }
+        if (pendingSnapshot != null) {
+            pendingSnapshot = null
+            SessionStateHolder.update { it.copy(statusLine = "안경 카메라가 촬영에 실패했습니다") }
+            scope.launch {
+                delay(SNAPSHOT_RETRY_DELAY_MS)
+                if (sessionState == SessionState.Idle) {
+                    pausedMicForCamera = false
+                } else if (!rtspStreamingActive) {
+                    resumeContinuousMicAfterCamera(duringLiveVision = bleVisionLoopJob?.isActive == true)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleSnapshotReady(event: GlassesEvent.SnapshotReady) {
+        if (event.captureFailed) {
+            handleSnapshotCaptureFailed(event)
+            return
+        }
+        val fastMode = event.fastMode
         snapshotAssembler.reset()
         snapshotFastMode = fastMode
+        // The glasses captured an image, which proves the firmware gate is open.
+        if (!gatePassed) {
+            gatePassed = true
+            lastAuthFailed = false
+        }
+
+        val unsolicited = pendingSnapshot == null && pendingToolSnapshot == null && !continuousBleSnapPending
+        if (unsolicited && System.currentTimeMillis() < orphanSnapshotUntilMs) {
+            // A loop frame whose wait was abandoned (vision stopped or timed out mid-capture).
+            orphanSnapshotUntilMs = 0L
+            relaxBleLinkIfIdle()
+            Log.i(TAG, "Dropping capture-done of an abandoned vision frame")
+            if (!continuousMicActive && !rtspStreamingActive) {
+                resumeContinuousMicAfterCamera(duringLiveVision = bleVisionLoopJob?.isActive == true)
+            }
+            return
+        }
+        // Chunks are only requested, and only answered, inside this window.
+        snapshotTransferUntilMs = System.currentTimeMillis() + SNAPSHOT_TRANSFER_WINDOW_MS
 
         // Physical AI button 2x triggers 0x73 [02] directly without prior app command
-        if (pendingSnapshot == null && pendingToolSnapshot == null) {
+        if (unsolicited) {
             dispatchTrigger(TriggerInput.AiButtonDouble, alreadyCaptured = true)
         }
 
         if (fastMode) {
             bleClient.sendFrame(GlassesCommands.thumbnailStreamRequest())
         } else {
-            bleClient.sendFrame(GlassesCommands.thumbnailChunkRequest(0))
+            requestSnapshotChunk(0)
+        }
+
+        // The camera lock ends with the capture itself (measured: `0x07` is refused with busy=6 while
+        // the shutter is pending, accepted right after `0x73 [02]`). The thumbnail transfer does not
+        // need the microphone off, so reopen it now instead of after the whole transfer.
+        snapshotReadyAtMs = System.currentTimeMillis()
+        snapshotMicFramesAtReady = debugOpusFrames
+        // While RTSP is starting up (LiveVision without the snapshot loop) the microphone stays off.
+        val rtspStarting = sessionState == SessionState.LiveVision && bleVisionLoopJob?.isActive != true
+        if (pausedMicForCamera && sessionState != SessionState.Idle && !rtspStreamingActive && !rtspStarting) {
+            resumeContinuousMicAfterCamera(duringLiveVision = true)
+        }
+        // Give the transfer its own full watchdog period (the resume above cancels the running one,
+        // and without the connection boost capture + transfer no longer fits into a single period).
+        if (pendingSnapshot != null) scheduleSnapshotResumeWatchdog()
+    }
+
+    private fun retrySnapshotFrame() =
+        if (continuousBleSnapPending) GlassesCommands.captureSnapshot(VISION_LOOP_QUALITY) else GlassesCommands.captureSnapshot()
+
+    /**
+     * Sequential transfer: every chunk is asked for by index, so one lost request or answer would
+     * stall the whole photo until the caller times out. Ask again when nothing arrives in time.
+     */
+    private suspend fun requestSnapshotChunk(index: Int) {
+        val seq = ++snapshotChunkSeq
+        bleClient.sendFrame(GlassesCommands.thumbnailChunkRequest(index))
+        scope.launch {
+            repeat(SNAPSHOT_CHUNK_RETRIES) { attempt ->
+                delay(SNAPSHOT_CHUNK_STALL_MS)
+                if (snapshotChunkSeq != seq || System.currentTimeMillis() > snapshotTransferUntilMs) return@launch
+                if (bleClient.connectionState.value != BleConnectionState.READY) return@launch
+                Log.w(TAG, "Snapshot chunk $index did not arrive in ${SNAPSHOT_CHUNK_STALL_MS}ms — asking again (${attempt + 1}/$SNAPSHOT_CHUNK_RETRIES)")
+                bleClient.sendFrame(GlassesCommands.thumbnailChunkRequest(index))
+            }
         }
     }
 
     private suspend fun handleThumbnailChunk(chunk: GlassesEvent.ThumbnailChunk) {
+        // A chunk with no transfer in flight, or an empty one (total 0), is a stray. Answering it
+        // with "next chunk, please" starts a request ping-pong that never ends and walks the index
+        // far past the image, so it is dropped without a reply.
+        if (chunk.total == 0 || System.currentTimeMillis() > snapshotTransferUntilMs) return
+        val sameImage = snapshotAssembler.expectedChunks == chunk.total
+        val before = snapshotAssembler.receivedChunks
         val assembled = snapshotAssembler.offer(chunk)
         if (assembled == null) {
             if (!snapshotFastMode) {
-                val nextIdx = snapshotAssembler.missingIndices().firstOrNull() ?: (chunk.index + 1)
-                bleClient.sendFrame(GlassesCommands.thumbnailChunkRequest(nextIdx))
+                // A second answer to a chunk that was asked for twice: the first one already moved
+                // the transfer on, so asking again here would double every request from now on.
+                if (sameImage && snapshotAssembler.receivedChunks == before) return
+                // Only ever ask for an index the glasses announced.
+                val nextIdx = snapshotAssembler.missingIndices().firstOrNull() ?: return
+                // Progress keeps the window open; a stalled transfer still ends 4 s after its last chunk.
+                snapshotTransferUntilMs = System.currentTimeMillis() + SNAPSHOT_CHUNK_GAP_MS
+                requestSnapshotChunk(nextIdx)
             }
+            return
+        }
+        snapshotChunkSeq++
+
+        snapshotTransferUntilMs = 0L
+        relaxBleLinkIfIdle()
+        val kb = (assembled.size / 1024).coerceAtLeast(1)
+
+        // Continuous BLE vision loop frames go straight to Live without spamming disk/cues.
+        if (continuousBleSnapPending && pendingSnapshot == null && pendingToolSnapshot == null) {
+            continuousBleSnapPending = false
+            bleVisionSnapWaiter?.complete(Unit)
+            bleVisionSnapWaiter = null
+            // A frame a tool call asked for goes back inside that call's response (so the model has
+            // it before it answers); every other loop frame feeds the realtime video channel.
+            val requested = visionFrameRequest
+            visionFrameRequest = null
+            if (liveProvider.isConnected) {
+                if (requested == null || !snapshotInToolResponse()) liveProvider.sendImageJpeg(assembled)
+                if (firstLiveVisionFramePending) {
+                    firstLiveVisionFramePending = false
+                    liveProvider.sendTextPrompt("방금 안경 카메라 첫 시야 프레임이 들어왔습니다. 지금 눈앞에 보이는 장면을 자연스럽게 설명해 주세요.")
+                }
+            }
+            SessionStateHolder.update { it.copy(lastSnapshotInfo = "${kb} KB · BLE 연속 시야") }
+            requested?.complete(assembled)
             return
         }
 
         val snapFile = saveSnapshotJpeg(assembled)
-        val kb = (assembled.size / 1024).coerceAtLeast(1)
-        Log.i(TAG, "BLE snapshot complete: ${assembled.size}B -> ${snapFile.name}")
+        Log.i(
+            TAG,
+            "BLE snapshot complete: ${assembled.size}B/${chunk.total} chunks -> ${snapFile.name} (transfer ${System.currentTimeMillis() - snapshotReadyAtMs}ms, " +
+                "mic frames during transfer=${debugOpusFrames - snapshotMicFramesAtReady})"
+        )
         cuePlayer.play(SoundCue.SNAPSHOT_CAPTURED)
         refreshLocalStoresInUi()
-        SessionStateHolder.update { it.copy(lastSnapshotInfo = "${kb} KB · 방금 촬영") }
 
         val toolWaiter = pendingToolSnapshot
         if (toolWaiter != null) {
             pendingToolSnapshot = null
             turnSnapshotPath = snapFile.absolutePath
+            lastSessionSnapshotPath = snapFile.absolutePath
             toolWaiter.complete(assembled)
             return
         }
@@ -523,8 +1571,10 @@ class GlassSessionService : Service() {
         pendingSnapshot = null
 
         if (req?.saveAsNote == true) {
+            val sid = currentSessionId.ifBlank { "sess_${System.currentTimeMillis()}" }
             timelineDb.insert(
                 TimelineEntry(
+                    sessionId = sid,
                     timestampMs = System.currentTimeMillis(),
                     mode = "note",
                     userText = "스냅샷 메모",
@@ -535,16 +1585,25 @@ class GlassSessionService : Service() {
             )
             refreshLocalStoresInUi()
             SessionStateHolder.update { it.copy(statusLine = "스냅샷을 기록 탭에 저장했습니다") }
+            resumeContinuousMicAfterCamera()
             return
         }
 
         turnSnapshotPath = snapFile.absolutePath
-        liveConnectJob?.join()
-        if (liveProvider.isConnected) {
-            liveProvider.sendImageJpeg(assembled)
-            req?.autoPrompt?.let { prompt ->
-                liveProvider.sendTextPrompt(prompt)
+        lastSessionSnapshotPath = snapFile.absolutePath
+        SessionStateHolder.update { it.copy(statusLine = "스냅샷 촬영 완료 (${kb} KB) · 질문하세요") }
+        // Waiting for the Live socket here would stall the BLE event collector, delaying the
+        // microphone confirmation (`0x73 [03,01]`) past its window, so finish on a separate coroutine.
+        val connectJob = liveConnectJob
+        scope.launch {
+            connectJob?.join()
+            if (liveProvider.isConnected) {
+                liveProvider.sendImageJpeg(assembled)
+                req?.autoPrompt?.let { prompt ->
+                    liveProvider.sendTextPrompt(prompt)
+                }
             }
+            resumeContinuousMicAfterCamera(duringLiveVision = bleVisionLoopJob?.isActive == true)
         }
     }
 
@@ -563,6 +1622,8 @@ class GlassSessionService : Service() {
                     }
 
                     is RealtimeEvent.ModelAudio -> {
+                        modelSpeakingActive = true
+                        echoMuteUntilMs = maxOf(echoMuteUntilMs, System.currentTimeMillis() + 900L)
                         if (sessionState == SessionState.Listening) {
                             dispatchTrigger(TriggerInput.ModelSpeechStarted)
                         }
@@ -572,7 +1633,9 @@ class GlassSessionService : Service() {
                     }
 
                     is RealtimeEvent.InputTranscription -> {
+                        if (BuildConfig.DEBUG) Log.d(TAG, "heard: ${ev.text}")
                         if (ev.text.isNotBlank()) {
+                            lastUserInputAtMs = System.currentTimeMillis()
                             appendTranscript(turnUserBuf, ev.text)
                             SessionStateHolder.update { it.copy(lastUserTranscript = turnUserBuf.toString()) }
                         }
@@ -593,47 +1656,92 @@ class GlassSessionService : Service() {
                     }
 
                     RealtimeEvent.Interrupted -> {
+                        Log.i(TAG, "Live interrupted (speaker audible=${pcmPlayer.isAudible()})")
+                        modelSpeakingActive = false
+                        echoMuteUntilMs = System.currentTimeMillis() + 300L
                         drainPlaybackQueue()
                         pcmPlayer.interrupt()
                         dispatchTrigger(TriggerInput.ModelTurnComplete)
                     }
 
                     RealtimeEvent.TurnComplete -> {
+                        Log.i(TAG, "Live turn complete")
+                        modelSpeakingActive = false
+                        echoMuteUntilMs = maxOf(
+                            System.currentTimeMillis() + 750L,
+                            pcmPlayer.audibleUntilMs + 750L,
+                        )
                         flushTurnToTimeline()
                         dispatchTrigger(TriggerInput.ModelTurnComplete)
+                        scope.launch {
+                            while (pcmPlayer.isAudible(tailMs = 250L)) {
+                                delay(150L)
+                            }
+                            pcmPlayer.pauseIdle()
+                        }
+                    }
+
+                    is RealtimeEvent.InteractionStatus -> {
+                        if (ev.status != lastInteractionStatus) {
+                            lastInteractionStatus = ev.status
+                            Log.i(TAG, "Live interactionStatus: ${ev.status}")
+                        }
                     }
 
                     is RealtimeEvent.ToolCall -> {
+                        Log.i(TAG, "ToolCall received: ${ev.calls.joinToString { "${it.name}(${it.args})" }}")
+                        val callGen = liveSessionGen
                         scope.launch {
                             val responses = ev.calls.map { call ->
                                 turnToolBadges.add(toolBadgeLabel(call.name))
-                                val res = phoneActions.execute(call.name, call.args)
-                                ToolResponse(id = call.id, name = call.name, response = res)
+                                val slot = ToolImageSlot()
+                                val res = withContext(slot) { phoneActions.execute(call.name, call.args) }
+                                val image = slot.image
+                                Log.i(TAG, "ToolCall result ${call.name} -> $res${if (image != null) " (+image ${image.size}B in response)" else ""}")
+                                ToolResponse(id = call.id, name = call.name, response = res, imageJpeg = image)
                             }
-                            liveProvider.sendToolResponse(responses)
+                            // A tool that outlived its conversation must not answer into the next one.
+                            if (callGen == liveSessionGen && sessionState != SessionState.Idle) {
+                                liveProvider.sendToolResponse(responses)
+                            } else {
+                                Log.i(TAG, "Dropping tool response of an ended session (gen $callGen -> $liveSessionGen)")
+                            }
                             refreshLocalStoresInUi()
                         }
                     }
 
                     is RealtimeEvent.Error -> {
                         Log.w(TAG, "Realtime error: ${ev.message}", ev.cause)
-                        cuePlayer.play(SoundCue.ERROR)
-                        stopRealtimeInternal(sendBleEnd = true)
-                        SessionStateHolder.update {
-                            it.copy(
-                                isActive = false,
-                                statusLine = "AI 연결 오류: ${ev.message.take(60)}"
-                            )
-                        }
-                    }
-
-                    is RealtimeEvent.Closed -> {
-                        if (sessionState != SessionState.Idle) {
+                        if (liveConnectJob?.isActive == true) {
+                            Log.i(TAG, "Ignoring RealtimeEvent.Error while connect/fallback retry is active")
+                        } else if (sessionState != SessionState.Idle) {
+                            cuePlayer.play(SoundCue.ERROR)
                             stopRealtimeInternal(sendBleEnd = true)
                             SessionStateHolder.update {
                                 it.copy(
                                     isActive = false,
-                                    statusLine = "세션 종료 · AI 버튼 1회로 다시 시작"
+                                    statusLine = "AI 연결 오류: ${ev.message.take(140)}"
+                                )
+                            }
+                        }
+                    }
+
+                    is RealtimeEvent.Closed -> {
+                        Log.i(TAG, "Live closed: ${ev.code} ${ev.reason}")
+                        if (liveConnectJob?.isActive == true) {
+                            Log.i(TAG, "Ignoring RealtimeEvent.Closed(${ev.code}) while connect/fallback retry is active")
+                        } else if (sessionState != SessionState.Idle) {
+                            val abnormal = ev.code != 1000
+                            if (abnormal) cuePlayer.play(SoundCue.ERROR)
+                            stopRealtimeInternal(sendBleEnd = true)
+                            SessionStateHolder.update {
+                                it.copy(
+                                    isActive = false,
+                                    statusLine = if (abnormal) {
+                                        "AI 세션이 끊김 (${ev.code}): ${ev.reason.take(140)}"
+                                    } else {
+                                        "세션 종료 · AI 버튼 1회로 다시 시작"
+                                    }
                                 )
                             }
                         }
@@ -645,20 +1753,88 @@ class GlassSessionService : Service() {
         }
     }
 
+    /** We are confident the gate is closed only when a ticket is missing or its auth failed. */
+    private fun isGateKnownClosed(): Boolean = !canAuthenticate() || lastAuthFailed
+
+    private fun canAuthenticate(): Boolean = hasAutoTicketProvider() || prefs.manualTicketJson.isNotBlank()
+
+    private fun warnGateClosed() {
+        val hasTicket = canAuthenticate()
+        val message = when {
+            !hasTicket -> "안경 인증 필요 — 제어 탭에서 BLE 티켓을 넣어 주세요"
+            else -> "안경 인증 실패 — ${SessionStateHolder.state.value.authStatusText}"
+        }
+        Log.w(TAG, "Trigger ignored, gate closed: $message")
+        cuePlayer.play(SoundCue.ERROR)
+        SessionStateHolder.update { it.copy(isActive = false, statusLine = message) }
+        ensureForeground(message)
+    }
+
     private suspend fun dispatchTrigger(input: TriggerInput, alreadyCaptured: Boolean = false) {
+        // Starting an AI session or capturing a snapshot needs the firmware gate open.
+        // If we know it is closed, tell the user why instead of opening a dead session.
+        val startsGlassesWork = input == TriggerInput.AiButtonSingle ||
+            input == TriggerInput.AiButtonDouble ||
+            input == TriggerInput.WakeWord ||
+            input == TriggerInput.WatchToggleVision ||
+            input == TriggerInput.WatchToggleTranslate
+        if (startsGlassesWork && sessionState == SessionState.Idle && !gatePassed) {
+            if (bleClient.connectionState.value != BleConnectionState.READY) {
+                val msg = "안경이 연결되어 있지 않습니다 — 다시 연결하는 중"
+                Log.w(TAG, "Trigger $input while BLE ${bleClient.connectionState.value}")
+                cuePlayer.play(SoundCue.ERROR)
+                SessionStateHolder.update { it.copy(statusLine = msg) }
+                val mac = activeMac.ifBlank { prefs.savedDeviceMac }
+                if (mac.isNotBlank()) connectToDevice(mac.uppercase())
+                return
+            }
+            // Gate state unknown or last attempt failed: authenticate now instead of failing blind.
+            if ((!authAttempted || lastAuthFailed) && canAuthenticate()) {
+                SessionStateHolder.update { it.copy(statusLine = "안경 인증 확인 중...") }
+                runAuthHandshake()
+            }
+            if (!gatePassed && isGateKnownClosed()) {
+                warnGateClosed()
+                return
+            }
+        }
+
         val transition = stateMutex.withLock {
             val cfg = currentRemapConfig()
-            val t = SessionStateMachine.reduce(sessionState, input, cfg)
+            val from = sessionState
+            val t = SessionStateMachine.reduce(from, input, cfg)
             sessionState = t.newState
+            if (input != TriggerInput.ModelSpeechStarted || from != t.newState) {
+                Log.i(TAG, "Trigger $input: $from -> ${t.newState} ${t.effects.map { it.javaClass.simpleName }}")
+            }
             t
         }
 
         syncSessionUiFlags(transition.newState)
 
+        // Never open continuous AI voice (`0x07`) in the same burst as a camera snapshot or RTSP boot;
+        // firmware rejects camera/RTSP commands with `busy=7` while `0x07` holds the MCU bus.
+        val hasCameraWork = transition.effects.any {
+            it is SessionEffect.CaptureSnapshot || it is SessionEffect.StartLiveVision
+        }
+
         for (effect in transition.effects) {
             when (effect) {
                 is SessionEffect.SendBle -> {
+                    val isContinuousStart = effect.frame.cmd == Cmd.CAMERA &&
+                        effect.frame.payload.size >= 3 &&
+                        (effect.frame.payload[2].toInt() and 0xFF) == 0x07
+                    if (isContinuousStart && hasCameraWork) {
+                        Log.i(TAG, "Deferring continuous mic (0x07) until camera/RTSP completes")
+                        continue
+                    }
+                    if (isContinuousStart) {
+                        lastContinuousStartSentMs = System.currentTimeMillis()
+                    }
                     bleClient.sendFrame(effect.frame)
+                    if (isContinuousStart) {
+                        scheduleMicUpgradeWatchdog()
+                    }
                 }
 
                 is SessionEffect.StartRealtime -> {
@@ -670,6 +1846,7 @@ class GlassSessionService : Service() {
                 }
 
                 SessionEffect.InterruptPlayback -> {
+                    modelSpeakingActive = false
                     drainPlaybackQueue()
                     pcmPlayer.interrupt()
                 }
@@ -680,22 +1857,79 @@ class GlassSessionService : Service() {
 
                 is SessionEffect.CaptureSnapshot -> {
                     pendingSnapshot = PendingSnapshot(effect.autoPrompt, effect.saveAsNote)
+                    retriedSnapAfterBusy7 = false
+                    snapshotCaptureRetried = false
+                    pausedMicForCamera = true
+                    micResumeSentAtMs = 0L
+                    scheduleSnapshotResumeWatchdog()
                     if (!alreadyCaptured) {
-                        bleClient.sendFrame(GlassesCommands.captureSnapshot())
+                        SessionStateHolder.update { it.copy(statusLine = "고화질 스냅샷 촬영 중...") }
+                        scope.launch {
+                            pauseContinuousMicForCamera()
+                            boostBleLinkForSnapshot()
+                            bleClient.sendFrame(GlassesCommands.captureSnapshot())
+                        }
                     }
                 }
 
                 SessionEffect.StartLiveVision -> {
-                    SessionStateHolder.update {
-                        it.copy(isLiveVisionOn = true, statusLine = "연속 시야(SoftAP RTSP) 시작 중...")
+                    // Live vision talks through the phone microphone: make sure it may record
+                    // before the stream is up (matters when the app has not been opened since the
+                    // glasses connected and the screen is off).
+                    requestMicrophoneGrant()
+                    stopLiveVisionResources(sendStopWifi = false)
+                    rtspBootAcked = false
+                    p2pConnected = false
+                    rtspStreamingActive = false
+                    retriedRtspAfterBusy7 = false
+                    rtspFallbackChannelTried = false
+                    lastRtspUrl = null
+                    visionWifiStarted = !prefs.liveVisionGlassesMic
+                    if (prefs.liveVisionGlassesMic) {
+                        SessionStateHolder.update { it.copy(isLiveVisionOn = true) }
+                        startBleContinuousVisionFallback("연속 시야 · 안경 마이크 유지(스냅샷)", exitWifi = false)
+                        continue
                     }
-                    bleClient.sendFrame(GlassesCommands.startRtspSoftAp())
+                    SessionStateHolder.update {
+                        it.copy(isLiveVisionOn = true, statusLine = "연속 시야(Wi-Fi Direct) 자동 연결 중...")
+                    }
+                    rtspP2pJob = scope.launch {
+                        pauseContinuousMicForCamera()
+                        if (sessionState != SessionState.LiveVision) return@launch
+                        // Android uses Wi-Fi Direct P2P (0x41 [02,01,14,01]) instead of SoftAP (02):
+                        // zero Wi-Fi confirmation popup and zero disruption to existing internet Wi-Fi.
+                        bleClient.sendFrame(GlassesCommands.startRtspP2p())
+                        val p2p = rtspP2pConnector.connectToGlasses(
+                            deviceName = activeName.ifBlank { prefs.savedDeviceName },
+                            deviceMac = activeMac.ifBlank { prefs.savedDeviceMac },
+                            timeoutMs = 18_000L,
+                        )
+                        if (sessionState != SessionState.LiveVision) return@launch
+                        if (p2p != null) {
+                            p2pConnected = true
+                            startRtspHeartbeatLoop()
+                            SessionStateHolder.update {
+                                it.copy(statusLine = "Wi-Fi Direct 연결됨 — RTSP 영상 시작 중...")
+                            }
+                            val url = resolveP2pRtspUrl(p2p.isGroupOwner, p2p.groupOwnerIp)
+                            if (sessionState == SessionState.LiveVision) {
+                                startRtspStreamIfIdle(url, useSoftApNetwork = false)
+                            }
+                        } else {
+                            startBleContinuousVisionFallback("Wi-Fi Direct 시간 초과 — BLE 연속 스냅샷(960×720)으로 전환")
+                        }
+                    }
                 }
 
                 SessionEffect.StopLiveVision -> {
-                    bleClient.sendFrame(GlassesCommands.stopWifi())
-                    rtspBinder.disconnect()
-                    SessionStateHolder.update { it.copy(isLiveVisionOn = false) }
+                    stopLiveVisionResources(sendStopWifi = true)
+                    SessionStateHolder.update { it.copy(isLiveVisionOn = false, lastSnapshotInfo = null) }
+                    if (sessionState != SessionState.Idle) {
+                        scope.launch {
+                            delay(400L)
+                            resumeContinuousMicAfterCamera()
+                        }
+                    }
                 }
 
                 SessionEffect.TriggerHaWebhook -> {
@@ -726,22 +1960,60 @@ class GlassSessionService : Service() {
             return
         }
 
+        modelSpeakingActive = false
+        echoMuteUntilMs = 0L
+        if (currentSessionId.isBlank()) {
+            currentSessionId = "sess_${System.currentTimeMillis()}"
+            sessionTurns.clear()
+            SessionStateHolder.update {
+                it.copy(
+                    currentSessionId = currentSessionId,
+                    currentSessionTurns = emptyList(),
+                    lastUserTranscript = "",
+                    lastAssistantTranscript = "",
+                    lastSnapshotInfo = null,
+                )
+            }
+        }
+
         pcmPlayer.quietMode = prefs.quietMode
         cuePlayer.quietMode = prefs.quietMode
         opusDecoder.start()
+        micRecorder?.start()
         pcmPlayer.start()
         startHeartbeatLoop()
         resetSilenceTimer()
 
+        val baseInstruction = buildString {
+            append(DEFAULT_SYSTEM_INSTRUCTION)
+            append("\n\n")
+            // Quiet mode asks for one-sentence answers; do not contradict it with a long-answer style.
+            append(spokenStyleInstruction(if (prefs.quietMode) "brief" else prefs.answerDetail, prefs.speechPace))
+            append("\n\n[Live Smart Glasses Runtime State]\n")
+            val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm (EEE)", Locale.KOREA).format(Date())
+            append("- Current local time: $nowStr\n")
+            SessionStateHolder.state.value.batteryPercent?.let { bat ->
+                val chg = if (SessionStateHolder.state.value.isCharging) " (charging)" else ""
+                append("- Glasses battery: $bat%$chg\n")
+            }
+            append("- Glasses camera right now: ${if (sessionState == SessionState.LiveVision) "ON (live streaming)" else "OFF (call capture_snapshot or start_live_vision before claiming to see anything)"}\n")
+            pendingResumeContext?.takeIf { it.isNotBlank() }?.let { history ->
+                append("\nContinue this existing conversation room seamlessly. Prior conversation context:\n")
+                append(history)
+            }
+        }
         val config = RealtimeConfig(
             apiKey = apiKey,
             modelId = if (translateMode) prefs.translateModelId else prefs.liveModelId,
-            systemInstruction = DEFAULT_SYSTEM_INSTRUCTION,
+            systemInstruction = baseInstruction,
             voiceName = prefs.voiceName,
             translateMode = translateMode,
             translateTargetLang = prefs.translateTargetLang,
             enableTools = !translateMode,
             quietMode = prefs.quietMode,
+            enableGoogleSearch = prefs.liveGoogleSearch,
+            proactiveVideo = prefs.liveProactiveVideo,
+            startOfSpeechSensitivity = START_SENSITIVITY,
         )
 
         SessionStateHolder.update {
@@ -754,41 +2026,121 @@ class GlassSessionService : Service() {
         ensureForeground(if (translateMode) "동시통역 실행 중" else "AI Live 대화 중")
 
         liveConnectJob?.cancel()
+        val myGen = ++liveSessionGen
         liveConnectJob = scope.launch {
+            var searchFallbackNotice: String? = null
+            Log.i(TAG, "Live connecting: model=${config.modelId} translate=$translateMode search=${config.enableGoogleSearch} gen=$myGen")
             runCatching {
-                liveProvider.connect(config)
+                try {
+                    liveProvider.connect(config)
+                } catch (e: java.io.IOException) {
+                    // Free-tier projects get "1011 ... exceeded your current quota" for native
+                    // `googleSearch` on gemini-4-live. Automatically bridge search through our
+                    // free-tier `web_search` tool (gemini-2.5-flash-lite Google Search grounding).
+                    if (!config.enableTools || !config.enableGoogleSearch || !isQuotaError(e)) throw e
+                    Log.w(TAG, "Native googleSearch refused (1011); retrying with free web_search tool bridge")
+                    val bridgeInstruction = "${config.systemInstruction.orEmpty()}\n$WEB_SEARCH_TOOL_INSTRUCTION".trim()
+                    liveProvider.connect(
+                        config.copy(
+                            enableGoogleSearch = false,
+                            enableWebSearchTool = true,
+                            systemInstruction = bridgeInstruction,
+                        )
+                    )
+                    searchFallbackNotice = "무료 Google 검색(web_search) 브리지로 연결됨 · 말씀하세요"
+                }
+                if (myGen != liveSessionGen) return@runCatching
+                Log.i(TAG, "Live setup complete (gen=$myGen)")
+                searchFallbackNotice?.let { notice ->
+                    SessionStateHolder.update { it.copy(statusLine = notice) }
+                    ensureForeground(notice)
+                }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException || myGen != liveSessionGen) return@onFailure
                 Log.e(TAG, "Live connect failed", err)
                 cuePlayer.play(SoundCue.ERROR)
                 stopRealtimeInternal(sendBleEnd = true)
                 SessionStateHolder.update {
                     it.copy(
                         isActive = false,
-                        statusLine = "연결 실패: ${err.message?.take(60) ?: "네트워크 오류"}"
+                        statusLine = "AI 연결 실패: ${describeLiveError(err)}"
                     )
                 }
             }
         }
     }
 
+    private fun isQuotaError(e: Throwable): Boolean {
+        val m = e.message.orEmpty()
+        return "1011" in m || "quota" in m.lowercase() || "RESOURCE_EXHAUSTED" in m
+    }
+
+    private fun describeLiveError(err: Throwable): String {
+        val msg = err.message.orEmpty()
+        return when {
+            "API key not valid" in msg || "API_KEY_INVALID" in msg -> "API 키가 올바르지 않습니다 (제어 탭에서 연결 테스트)"
+            "not found" in msg && "model" in msg.lowercase() -> "모델 ID를 찾을 수 없습니다: ${msg.take(100)}"
+            "timed out" in msg -> "응답 시간 초과 — 네트워크를 확인하세요"
+            isQuotaError(err) -> "할당량 초과 — AI Studio 사용량·결제 상태 확인 (제어 탭 연결 테스트로 원인 진단)"
+            msg.isBlank() -> err.javaClass.simpleName
+            else -> msg.take(140)
+        }
+    }
+
     private fun stopRealtimeInternal(sendBleEnd: Boolean) {
+        liveSessionGen++
         heartbeatJob?.cancel()
         heartbeatJob = null
+        micUpgradeWatchdogJob?.cancel()
+        micUpgradeWatchdogJob = null
+        snapshotResumeWatchdogJob?.cancel()
+        snapshotResumeWatchdogJob = null
         silenceTimerJob?.cancel()
         silenceTimerJob = null
         liveConnectJob?.cancel()
         liveConnectJob = null
+        pendingSnapshot = null
+        micResumeSentAtMs = 0L
+        rtspExitMicRetries = 0
+        visionFrameRequest?.cancel()
+        visionFrameRequest = null
+        throughputResetJob?.cancel()
+        bleClient.setHighThroughput(false)
+        snapshotTransferUntilMs = 0L
+        pendingToolSnapshot?.cancel()
+        pendingToolSnapshot = null
+        lastToolSnapshotAtMs = 0L
+        snapshotCaptureRetried = false
+        snapshotRetrySentAtMs = 0L
+        snapshotFailedAtMs = 0L
+        lastSessionSnapshotPath = null
+        pruneOldSnapshots()
+        continuousMicActive = false
+        pendingContinuousUpgrade = false
+        pausedMicForCamera = false
+        modelSpeakingActive = false
+        echoMuteUntilMs = 0L
+        bleVisionSnapWaiter?.cancel()
+        bleVisionSnapWaiter = null
+        stopLiveVisionResources(sendStopWifi = sessionState == SessionState.LiveVision)
 
         flushTurnToTimeline()
+        currentSessionId = ""
+        pendingResumeContext = null
+        SessionStateHolder.update { it.copy(lastSnapshotInfo = null) }
         liveProvider.disconnect()
         opusDecoder.stop()
+        localMic.stop()
+        pcmPlayer.setCommunicationMode(false)
+        micRecorder?.stop()
         drainPlaybackQueue()
         pcmPlayer.interrupt()
 
         if (sendBleEnd) {
             scope.launch {
                 stateMutex.withLock { sessionState = SessionState.Idle }
-                bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.END))
+                bleClient.sendFrame(GlassesCommands.stopAiVoice())
+                bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.LISTENING))
                 syncSessionUiFlags(SessionState.Idle)
             }
         } else {
@@ -796,42 +2148,538 @@ class GlassSessionService : Service() {
         }
     }
 
+    private suspend fun pauseContinuousMicForCamera(forceStop: Boolean = false) {
+        if (bleClient.connectionState.value != BleConnectionState.READY) return
+        pausedMicForCamera = true
+        micResumeSentAtMs = 0L
+        micUpgradeWatchdogJob?.cancel()
+        micUpgradeWatchdogJob = null
+        val wasActive = forceStop ||
+            continuousMicActive ||
+            (System.currentTimeMillis() - lastContinuousStartSentMs) in 0..3_500L
+        continuousMicActive = false
+        if (wasActive) {
+            Log.i(TAG, "Pausing continuous AI mic (0x0B) so camera/RTSP avoids busy=7")
+            bleClient.sendFrame(GlassesCommands.stopAiVoice())
+            delay(MIC_STOP_SETTLE_MS)
+        }
+    }
+
+    private suspend fun resumeContinuousMicAfterCamera(duringLiveVision: Boolean = false) {
+        snapshotResumeWatchdogJob?.cancel()
+        snapshotResumeWatchdogJob = null
+        pausedMicForCamera = false
+        if (sessionState == SessionState.Idle) return
+        if (sessionState == SessionState.LiveVision && !duringLiveVision) return
+        if (bleClient.connectionState.value != BleConnectionState.READY) return
+        // Callers overlap (capture-done handler, then the tool/loop `finally`): send `0x07` only once.
+        micResumeMutex.withLock {
+            val resumePending = (System.currentTimeMillis() - micResumeSentAtMs) in 0..3_500L
+            if (!continuousMicActive && !resumePending) {
+                Log.i(TAG, "Resuming continuous AI mic (0x07) after camera operation")
+                micResumeSentAtMs = System.currentTimeMillis()
+                lastContinuousStartSentMs = System.currentTimeMillis()
+                bleClient.sendFrame(GlassesCommands.startContinuousAiVoice())
+                scheduleMicUpgradeWatchdog()
+            }
+        }
+    }
+
+    private fun scheduleSnapshotResumeWatchdog() {
+        snapshotResumeWatchdogJob?.cancel()
+        snapshotResumeWatchdogJob = scope.launch {
+            delay(7_500L)
+            if (pendingSnapshot == null && !pausedMicForCamera) return@launch
+            Log.w(TAG, "Snapshot timed out after 7.5s in $sessionState — clearing it")
+            pendingSnapshot = null
+            snapshotTransferUntilMs = 0L
+            relaxBleLinkIfIdle()
+            when {
+                sessionState == SessionState.Idle -> pausedMicForCamera = false
+                // RTSP owns the camera and the microphone; nothing to reopen there.
+                sessionState == SessionState.LiveVision && bleVisionLoopJob?.isActive != true -> Unit
+                else -> resumeContinuousMicAfterCamera(duringLiveVision = sessionState == SessionState.LiveVision)
+            }
+        }
+    }
+
+    private fun scheduleMicUpgradeWatchdog() {
+        micUpgradeWatchdogJob?.cancel()
+        micUpgradeWatchdogJob = scope.launch {
+            val sentAt = lastContinuousStartSentMs
+            delay(2_200L)
+            if (sessionState == SessionState.Idle || pausedMicForCamera || rtspStreamingActive) return@launch
+            if (bleClient.connectionState.value != BleConnectionState.READY) return@launch
+            val noAudioYet = lastAudioFrameMs < sentAt
+            if (noAudioYet && !continuousMicActive) {
+                Log.w(TAG, "No Opus frames 2.2s after 0x41 [02,01,07,01] — retrying continuous AI voice start")
+                lastContinuousStartSentMs = System.currentTimeMillis()
+                bleClient.sendFrame(GlassesCommands.startContinuousAiVoice())
+            }
+        }
+    }
+
+    private fun startRtspHeartbeatLoop() {
+        rtspHeartbeatJob?.cancel()
+        rtspHeartbeatJob = scope.launch {
+            while (isActive && sessionState == SessionState.LiveVision) {
+                delay(5_000L)
+                if (bleClient.connectionState.value == BleConnectionState.READY) {
+                    bleClient.sendFrame(GlassesCommands.rtspHeartbeat())
+                }
+            }
+        }
+    }
+
+    private suspend fun waitForRtspIpOrDefault(): String {
+        repeat(16) {
+            lastRtspUrl?.let { return it }
+            delay(500L)
+        }
+        return "rtsp://192.168.49.49:8554/ch0"
+    }
+
+    private suspend fun resolveP2pRtspUrl(isGroupOwner: Boolean, groupOwnerIp: String?): String {
+        val waitSteps = if (!isGroupOwner && !groupOwnerIp.isNullOrBlank()) 4 else 16
+        repeat(waitSteps) {
+            lastRtspUrl?.let { return it }
+            delay(400L)
+        }
+        if (!isGroupOwner && !groupOwnerIp.isNullOrBlank()) {
+            return "rtsp://$groupOwnerIp:8554/ch0"
+        }
+        return "rtsp://192.168.49.49:8554/ch0"
+    }
+
+    private fun startRtspStreamIfIdle(url: String, useSoftApNetwork: Boolean) {
+        synchronized(rtspStartLock) {
+            if (rtspStreamingActive || sessionState != SessionState.LiveVision) return
+            rtspStreamingActive = true
+            rtspRetryCount = 0
+        }
+        startRtspStream(url, useSoftApNetwork = useSoftApNetwork, initialDelayMs = 450L)
+    }
+
+    private fun startRtspStream(url: String, useSoftApNetwork: Boolean = false, initialDelayMs: Long = 0L) {
+        bleVisionLoopJob?.cancel()
+        bleVisionLoopJob = null
+        continuousBleSnapPending = false
+        SessionStateHolder.update { it.copy(statusLine = "연속 시야 RTSP 1fps (고화질) 연결 중...") }
+        scope.launch {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+            if (sessionState != SessionState.LiveVision || !rtspStreamingActive) return@launch
+            rtspGrabber.start(
+                rtspUrl = url,
+                network = if (useSoftApNetwork) rtspBinder.localNetwork else null,
+                intervalMs = 1_000L,
+                onFrame = { jpeg ->
+                    lastRtspFrame = jpeg
+                    lastRtspFrameAtMs = SystemClock.elapsedRealtime()
+                    if (sessionState == SessionState.LiveVision && liveProvider.isConnected) {
+                        liveProvider.sendImageJpeg(jpeg)
+                        if (firstLiveVisionFramePending) {
+                            firstLiveVisionFramePending = false
+                            liveProvider.sendTextPrompt("방금 실시간 안경 카메라 첫 영상 프레임이 들어왔습니다. 지금 눈앞에 보이는 장면을 자연스럽게 설명해 주세요.")
+                        }
+                        SessionStateHolder.update {
+                            it.copy(
+                                statusLine = when {
+                                    rtspMicActive -> "연속 시야 실시간 영상 · 안경 마이크(Wi-Fi) 대화 중"
+                                    localMic.isRunning -> "연속 시야 실시간 영상 · 폰 마이크로 대화 중"
+                                    else -> "연속 시야 실시간 영상 스트리밍 중"
+                                },
+                                lastSnapshotInfo = "${(jpeg.size / 1024).coerceAtLeast(1)} KB · RTSP 1fps"
+                            )
+                        }
+                    }
+                },
+                onError = { err ->
+                    if (sessionState == SessionState.LiveVision && rtspStreamingActive) {
+                        if (rtspRetryCount < 2) {
+                            rtspRetryCount++
+                            Log.w(TAG, "RTSP error ($err) — retry #$rtspRetryCount on $url in 800ms")
+                            startRtspStream(url, useSoftApNetwork = useSoftApNetwork, initialDelayMs = 800L)
+                        } else if (!rtspFallbackChannelTried && url.endsWith("/ch0")) {
+                            rtspFallbackChannelTried = true
+                            rtspRetryCount = 0
+                            val altUrl = url.removeSuffix("/ch0") + "/ch4"
+                            Log.w(TAG, "RTSP /ch0 failed ($err) — retrying $altUrl")
+                            startRtspStream(altUrl, useSoftApNetwork = useSoftApNetwork, initialDelayMs = 300L)
+                        } else {
+                            rtspStreamingActive = false
+                            startBleContinuousVisionFallback("RTSP 오류($err) — BLE 연속 스냅샷(960×720)으로 전환")
+                        }
+                    }
+                },
+                onAudioPcm16k = ::onRtspAudioPcm,
+            )
+            // Voice input alongside RTSP. Measured on firmware 1.00.06: the BLE microphone is refused
+            // while streaming (busy=20) and the stream's audio track never carries a packet, so the
+            // phone's own microphone takes over at once. Playback stays on A2DP; no call-audio link.
+            val myGrabGen = ++rtspGrabGen
+            rtspMicActive = false
+            pausedMicForCamera = false
+            startFallbackLocalMicForRtsp()
+            // Should a firmware ever put sound on that track, prefer it: it is the glasses' microphone.
+            var waitedMs = 0L
+            while (waitedMs < RTSP_MIC_DECISION_MS && rtspGrabber.audioPeak < RTSP_MIC_MIN_PEAK) {
+                delay(250L)
+                waitedMs += 250L
+                if (myGrabGen != rtspGrabGen || sessionState != SessionState.LiveVision || !rtspStreamingActive) return@launch
+            }
+            if (myGrabGen != rtspGrabGen || sessionState != SessionState.LiveVision || !rtspStreamingActive) return@launch
+            val frames = rtspGrabber.audioFramesDecoded
+            val peak = rtspGrabber.audioPeak
+            if (frames > 0 && peak >= RTSP_MIC_MIN_PEAK) {
+                localMic.stop()
+                rtspMicActive = true
+                Log.i(TAG, "RTSP audio track is live (frames=$frames peak=$peak after ${waitedMs}ms) — using it as the glasses mic")
+                SessionStateHolder.update { it.copy(statusLine = "연속 시야 실시간 영상 · 안경 마이크(Wi-Fi) 대화 중") }
+            }
+        }
+    }
+
+    /** 16 kHz mono PCM from the RTSP stream's audio track (called on the RTSP reader thread). */
+    private fun onRtspAudioPcm(pcm: ByteArray) {
+        if (sessionState != SessionState.LiveVision || !liveProvider.isConnected) return
+        // Another mic source took over (fallback path): do not send two overlapping streams.
+        if (localMic.isRunning || continuousMicActive) return
+        resetSilenceTimer()
+        val suppressEcho = prefs.echoSuppressionEnabled &&
+            (modelSpeakingActive || pcmPlayer.isAudible(tailMs = 750L) || System.currentTimeMillis() < echoMuteUntilMs)
+        liveProvider.sendAudioPcm16k(if (suppressEcho) ByteArray(pcm.size) else pcm)
+    }
+
+    private fun startFallbackLocalMicForRtsp() {
+        if (sessionState != SessionState.LiveVision || localMic.isRunning) return
+        pcmPlayer.setCommunicationMode(false)
+        val route = localMic.start { pcm ->
+            if (sessionState == SessionState.LiveVision && liveProvider.isConnected) {
+                resetSilenceTimer()
+                val nowMs = System.currentTimeMillis()
+                val suppressEcho = prefs.echoSuppressionEnabled &&
+                    (modelSpeakingActive || pcmPlayer.isAudible(tailMs = 750L) || nowMs < echoMuteUntilMs)
+                val outbound = if (suppressEcho) ByteArray(pcm.size) else pcm
+                liveProvider.sendAudioPcm16k(outbound)
+            }
+        }
+        when (route) {
+            FallbackMicRoute.DEVICE_MIC -> {
+                SessionStateHolder.update { it.copy(statusLine = "연속 시야 실시간 영상 · 폰 마이크로 대화 중") }
+                scope.launch {
+                    delay(1_200L)
+                    if (localMic.isRunning && localMic.isSilencedBySystem() && !fgsMicrophoneType) {
+                        requestMicrophoneGrant()
+                        delay(1_500L)
+                    }
+                    if (localMic.isRunning && localMic.isSilencedBySystem()) {
+                        Log.w(TAG, "Device mic is silenced by the system (fgsMic=$fgsMicrophoneType) — the app must be opened once after connecting")
+                        SessionStateHolder.update { it.copy(statusLine = "폰 마이크가 막혀 있습니다 · 앱을 한 번 열어 주세요") }
+                        if (liveProvider.isConnected) {
+                            liveProvider.sendTextPrompt("시스템 안내: 실시간 영상은 켜졌지만 휴대폰이 잠겨 있어 휴대폰 마이크가 막혔습니다. 사용자에게 '휴대폰에서 앱을 한 번 열어 주세요'라고 한 문장으로만 안내하세요.")
+                        }
+                    }
+                }
+            }
+            FallbackMicRoute.NONE -> {
+                Log.w(TAG, "Device mic unavailable during RTSP (permission or audio focus) — vision continues without voice input")
+                SessionStateHolder.update { it.copy(statusLine = "연속 시야 실시간 영상 · 마이크 권한 필요") }
+            }
+        }
+    }
+
+    /**
+     * Continuous vision over BLE snapshots, keeping the glasses microphone. The firmware cannot
+     * capture while its microphone streams (busy=7), so every frame costs a microphone pause of
+     * about 2.3 s (capture only; the transfer runs with the microphone back on). Frames are
+     * therefore taken while the model is talking (the microphone is echo-gated then anyway) or
+     * once the wearer has been quiet for a moment, and never mid-sentence unless long overdue.
+     */
+    private fun startBleContinuousVisionFallback(statusReason: String, exitWifi: Boolean = true) {
+        rtspMicActive = false
+        rtspGrabGen++
+        rtspGrabber.stop()
+        localMic.stop()
+        pcmPlayer.setCommunicationMode(false)
+        rtspStreamingActive = false
+        p2pConnected = false
+        rtspHeartbeatJob?.cancel()
+        rtspHeartbeatJob = null
+        rtspP2pConnector.disconnect()
+        rtspBinder.disconnect()
+        Log.i(TAG, "Starting BLE continuous vision loop: $statusReason")
+        SessionStateHolder.update { it.copy(statusLine = statusReason) }
+
+        bleVisionLoopJob?.cancel()
+        bleVisionLoopJob = scope.launch {
+            // Exit glasses RTSP Wi-Fi mode (0x15) first so BLE snapshots (0x06) do not hit busy=20.
+            if (exitWifi && bleClient.connectionState.value == BleConnectionState.READY) {
+                bleClient.sendFrame(GlassesCommands.stopWifi())
+                visionWifiStarted = false
+                delay(500L)
+            }
+            lastVisionFrameMs = 0L
+            while (isActive && sessionState == SessionState.LiveVision) {
+                val now = System.currentTimeMillis()
+                val sinceFrame = now - lastVisionFrameMs
+                // While the model talks the microphone only sends silence (echo gate): a free window.
+                val freeWindow = modelSpeakingActive && prefs.echoSuppressionEnabled
+                val userQuiet = now - lastUserVoiceMs >= VISION_USER_QUIET_MS
+                val due = sinceFrame >= (if (freeWindow) VISION_GAP_WHILE_MODEL_TALKS_MS else VISION_GAP_IDLE_MS)
+                val overdue = sinceFrame >= VISION_GAP_MAX_MS
+                if (bleClient.connectionState.value == BleConnectionState.READY &&
+                    pendingSnapshot == null &&
+                    pendingToolSnapshot == null &&
+                    ((due && (freeWindow || userQuiet)) || overdue || visionFrameRequest != null)
+                ) {
+                    pauseContinuousMicForCamera()
+                    boostBleLinkForSnapshot()
+                    retriedSnapAfterBusy7 = false
+                    continuousBleSnapPending = true
+                    val waiter = CompletableDeferred<Unit>()
+                    bleVisionSnapWaiter = waiter
+                    bleClient.sendFrame(GlassesCommands.captureSnapshot(VISION_LOOP_QUALITY))
+                    val arrived = withTimeoutOrNull(6_000L) { waiter.await() } != null
+                    continuousBleSnapPending = false
+                    if (bleVisionSnapWaiter === waiter) bleVisionSnapWaiter = null
+                    lastVisionFrameMs = System.currentTimeMillis()
+                    if (!arrived) {
+                        orphanSnapshotUntilMs = System.currentTimeMillis() + ORPHAN_SNAPSHOT_WINDOW_MS
+                        snapshotTransferUntilMs = 0L
+                        visionFrameRequest?.cancel()
+                        visionFrameRequest = null
+                    }
+                    // Normally already reopened at capture-done; this covers a capture that never came.
+                    if (isActive && sessionState == SessionState.LiveVision) {
+                        resumeContinuousMicAfterCamera(duringLiveVision = true)
+                    }
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun stopLiveVisionResources(sendStopWifi: Boolean) {
+        rtspBootWatchdogJob?.cancel()
+        rtspBootWatchdogJob = null
+        rtspP2pJob?.cancel()
+        rtspP2pJob = null
+        bleVisionLoopJob?.cancel()
+        bleVisionLoopJob = null
+        if (continuousBleSnapPending) {
+            orphanSnapshotUntilMs = System.currentTimeMillis() + ORPHAN_SNAPSHOT_WINDOW_MS
+            snapshotTransferUntilMs = 0L
+        }
+        continuousBleSnapPending = false
+        visionFrameRequest?.cancel()
+        visionFrameRequest = null
+        p2pConnected = false
+        rtspStreamingActive = false
+        firstLiveVisionFramePending = false
+        rtspMicActive = false
+        lastRtspFrame = null
+        rtspGrabGen++
+        rtspHeartbeatJob?.cancel()
+        rtspHeartbeatJob = null
+        rtspGrabber.stop()
+        localMic.stop()
+        pcmPlayer.setCommunicationMode(false)
+        rtspP2pConnector.disconnect()
+        rtspBinder.disconnect()
+        lastRtspUrl = null
+        if (sendStopWifi && visionWifiStarted && bleClient.connectionState.value == BleConnectionState.READY) {
+            scope.launch { bleClient.sendFrame(GlassesCommands.stopWifi()) }
+        }
+        visionWifiStarted = false
+    }
+
     private suspend fun handleGlassesTool(toolName: String, args: JsonObject): JsonObject = when (toolName) {
-        "capture_snapshot", "take_photo" -> {
+        "capture_snapshot" -> {
             if (bleClient.connectionState.value != BleConnectionState.READY) {
                 buildJsonObject {
                     put("ok", JsonPrimitive(false))
                     put("error", JsonPrimitive("안경이 연결되어 있지 않습니다."))
                 }
-            } else {
-                val deferred = CompletableDeferred<ByteArray>()
-                pendingToolSnapshot = deferred
-                bleClient.sendFrame(GlassesCommands.captureSnapshot())
-                val jpeg = withTimeoutOrNull(8_500L) { deferred.await() }
-                if (pendingToolSnapshot === deferred) pendingToolSnapshot = null
-                if (jpeg != null) {
-                    liveProvider.sendImageJpeg(jpeg)
+            } else if (sessionState == SessionState.LiveVision && rtspStreamingActive) {
+                // The camera belongs to the RTSP stream now: a BLE snapshot is refused (busy=20) and
+                // would only time out. Answer with the freshest stream frame instead.
+                val requestedAt = SystemClock.elapsedRealtime()
+                var frame = lastRtspFrame?.takeIf { requestedAt - lastRtspFrameAtMs <= RTSP_SNAPSHOT_MAX_AGE_MS }
+                if (frame == null) {
+                    withTimeoutOrNull(RTSP_SNAPSHOT_WAIT_MS) {
+                        while (lastRtspFrameAtMs < requestedAt) delay(100L)
+                    }
+                    frame = lastRtspFrame?.takeIf { lastRtspFrameAtMs >= requestedAt }
+                }
+                if (frame != null) {
+                    val slot = currentCoroutineContext()[ToolImageSlot]
+                    if (snapshotInToolResponse() && slot != null) slot.image = frame else liveProvider.sendImageJpeg(frame)
                     buildJsonObject {
                         put("ok", JsonPrimitive(true))
-                        put("bytes", JsonPrimitive(jpeg.size))
-                        put("message", JsonPrimitive("안경 카메라 스냅샷을 전송했습니다."))
+                        put("bytes", JsonPrimitive(frame.size))
+                        put("message", JsonPrimitive("연속 시야가 켜져 있어 실시간 영상의 최신 프레임을 다시 보냈습니다. 지금 들어온 이미지를 보고 사용자 질문에 바로 답하세요."))
                     }
                 } else {
                     buildJsonObject {
                         put("ok", JsonPrimitive(false))
-                        put("error", JsonPrimitive("스냅샷 수신 시간 초과"))
+                        put("error", JsonPrimitive("연속 시야가 연결 중이라 아직 영상 프레임이 없습니다. 몇 초 뒤 영상이 들어오면 그 장면으로 답하세요."))
                     }
+                }
+            } else if (sessionState == SessionState.LiveVision && bleVisionLoopJob?.isActive == true) {
+                // The snapshot loop owns the camera: ask it for a frame now instead of racing it.
+                val request = CompletableDeferred<ByteArray>()
+                visionFrameRequest = request
+                val frame = withTimeoutOrNull(8_500L) { runCatching { request.await() }.getOrNull() }
+                if (visionFrameRequest === request) visionFrameRequest = null
+                if (frame != null) {
+                    if (snapshotInToolResponse()) currentCoroutineContext()[ToolImageSlot]?.image = frame
+                    buildJsonObject {
+                        put("ok", JsonPrimitive(true))
+                        put("bytes", JsonPrimitive(frame.size))
+                        put("message", JsonPrimitive("연속 시야의 방금 찍은 새 프레임입니다. 이 이미지를 보고 사용자 질문에 바로 답하세요."))
+                    }
+                } else {
+                    buildJsonObject {
+                        put("ok", JsonPrimitive(false))
+                        put("error", JsonPrimitive("새 프레임 수신 시간 초과 — 잠시 후 다음 프레임이 들어오면 그 장면으로 답하세요."))
+                    }
+                }
+            } else if (sessionState == SessionState.LiveVision) {
+                // RTSP is still connecting: the camera is already reserved for the stream.
+                buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("연속 시야가 연결 중이라 아직 영상 프레임이 없습니다. 몇 초 뒤 영상이 들어오면 그 장면으로 답하세요."))
+                }
+            } else if (pendingToolSnapshot != null) {
+                buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("이미 촬영 중입니다. 그 사진이 도착하면 답하세요."))
+                }
+            } else if (System.currentTimeMillis() - lastToolSnapshotAtMs in 0 until SNAPSHOT_REPEAT_GUARD_MS &&
+                lastUserInputAtMs <= lastToolSnapshotAtMs
+            ) {
+                // The model sometimes fires a second capture for the same question (the user has said
+                // nothing since the photo was delivered): one shutter is enough.
+                Log.i(TAG, "capture_snapshot repeated ${System.currentTimeMillis() - lastToolSnapshotAtMs}ms after the last photo — not shooting again")
+                buildJsonObject {
+                    put("ok", JsonPrimitive(true))
+                    put("message", JsonPrimitive("방금 촬영해 전달한 사진이 이 질문의 사진입니다. 다시 촬영하지 않았으니 그 사진으로 답하세요."))
+                }
+            } else {
+                val deferred = CompletableDeferred<ByteArray>()
+                pendingToolSnapshot = deferred
+                retriedSnapAfterBusy7 = false
+                snapshotCaptureRetried = false
+                try {
+                    pauseContinuousMicForCamera()
+                    boostBleLinkForSnapshot()
+                    bleClient.sendFrame(GlassesCommands.captureSnapshot())
+                    val jpeg = withTimeoutOrNull(SNAPSHOT_TOOL_WAIT_MS) { deferred.await() }
+                    if (pendingToolSnapshot === deferred) pendingToolSnapshot = null
+                    if (jpeg == null) {
+                        // Whatever still arrives belongs to nobody: drop its chunks and its capture-done.
+                        snapshotTransferUntilMs = 0L
+                        orphanSnapshotUntilMs = System.currentTimeMillis() + ORPHAN_SNAPSHOT_WINDOW_MS
+                    }
+                    if (jpeg != null && jpeg.isNotEmpty()) {
+                        lastToolSnapshotAtMs = System.currentTimeMillis()
+                        // The tool response makes the model speak at once, so the picture has to be
+                        // in its context first: a realtime frame sent just ahead of the response was
+                        // still missing when the answer started ("아무것도 안 보여요", then a second,
+                        // correct answer once the frame had been taken in).
+                        // Measured on gemini-4-live: with the JPEG inside the function response the
+                        // first answer already describes it, and no second answer follows.
+                        when (prefs.snapshotDelivery) {
+                            "client_content" -> liveProvider.sendImageContent(jpeg)
+                            "realtime" -> liveProvider.sendImageJpeg(jpeg)
+                            "realtime_delay" -> {
+                                liveProvider.sendImageJpeg(jpeg)
+                                delay(SNAPSHOT_FRAME_SETTLE_MS)
+                            }
+                            else -> {
+                                val slot = currentCoroutineContext()[ToolImageSlot]
+                                if (slot != null) slot.image = jpeg else liveProvider.sendImageJpeg(jpeg)
+                            }
+                        }
+                        buildJsonObject {
+                            put("ok", JsonPrimitive(true))
+                            put("bytes", JsonPrimitive(jpeg.size))
+                            put("message", JsonPrimitive("안경 카메라로 방금 촬영한 1인칭 사진입니다. 이 사진을 보고 바로 답하세요. 이 사진은 촬영 순간의 장면이니, 사용자가 나중에 눈앞의 것을 다시 물으면 그때 새로 촬영하세요."))
+                        }
+                    } else {
+                        val reason = if (jpeg == null) "사진을 받지 못했습니다(시간 초과)." else "안경 카메라가 촬영에 실패했습니다."
+                        buildJsonObject {
+                            put("ok", JsonPrimitive(false))
+                            put("error", JsonPrimitive("$reason 이 도구를 다시 호출하지 말고, 잠시 후 다시 말해 달라고 한 문장으로만 안내하세요."))
+                        }
+                    }
+                } finally {
+                    if (pendingToolSnapshot === deferred) pendingToolSnapshot = null
+                    resumeContinuousMicAfterCamera()
+                }
+            }
+        }
+
+        "keep_snapshot" -> {
+            // Only a photo taken in this conversation counts: never fall back to some older file.
+            val src = (turnSnapshotPath ?: lastSessionSnapshotPath)?.let(::File)?.takeIf { it.exists() }
+            val kept = src != null && withContext(Dispatchers.IO) { copySnapshotToGallery(src) }
+            buildJsonObject {
+                put("ok", JsonPrimitive(kept))
+                if (kept) {
+                    put("message", JsonPrimitive("방금 사진을 휴대폰 갤러리의 OpenLens 앨범에 보관했습니다. 자동 삭제되지 않습니다."))
+                } else {
+                    put("error", JsonPrimitive(if (src == null) "이번 대화에서 찍은 스냅샷이 없습니다. 먼저 사진을 찍은 뒤 보관하세요." else "갤러리에 저장하지 못했습니다."))
+                }
+            }
+        }
+
+        "take_photo" -> {
+            if (bleClient.connectionState.value != BleConnectionState.READY) {
+                buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("안경이 연결되어 있지 않습니다."))
+                }
+            } else if (sessionState == SessionState.LiveVision) {
+                // RTSP refuses every camera command (busy=20), and the snapshot loop owns the camera.
+                buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("연속 시야 중에는 사진을 저장할 수 없습니다. 연속 시야를 끈 뒤 다시 시도하세요."))
+                }
+            } else {
+                try {
+                    pauseContinuousMicForCamera()
+                    bleClient.sendFrame(GlassesCommands.takePhoto())
+                    delay(1_200L)
+                    bleClient.sendFrame(GlassesCommands.mediaCountQuery())
+                    buildJsonObject {
+                        put("ok", JsonPrimitive(true))
+                        put("message", JsonPrimitive("안경 카메라로 고화질 사진을 촬영했습니다."))
+                    }
+                } finally {
+                    resumeContinuousMicAfterCamera()
                 }
             }
         }
 
         "start_live_vision" -> {
-            if (sessionState != SessionState.LiveVision) {
+            val alreadyOn = sessionState == SessionState.LiveVision
+            if (!alreadyOn) {
+                firstLiveVisionFramePending = true
                 dispatchTrigger(TriggerInput.WatchToggleVision)
             }
             buildJsonObject {
                 put("ok", JsonPrimitive(true))
-                put("message", JsonPrimitive("연속 시야(SoftAP RTSP) 모드를 시작했습니다."))
+                put(
+                    "message",
+                    JsonPrimitive(
+                        if (alreadyOn) {
+                            "실시간 안경 카메라가 이미 켜져 있습니다. 지금 들어오는 영상 프레임을 보고 답하세요."
+                        } else {
+                            "안경 Wi-Fi Direct 실시간 카메라를 켜고 있습니다 (약 2-4초 후 첫 영상 프레임이 도착합니다). 아직 영상이 도착하기 전에는 장면을 추측하지 말고 '안경 카메라 켜고 있어요' 정도로만 짧게 안내하세요."
+                        }
+                    )
+                )
             }
         }
 
@@ -845,9 +2693,22 @@ class GlassSessionService : Service() {
             }
         }
 
-        "start_video" -> buildJsonObject {
-            put("ok", JsonPrimitive(false))
-            put("message", JsonPrimitive("동영상 녹화는 안경 앞 버튼 2회 누르기로 시작할 수 있습니다."))
+        "start_video" -> {
+            if (bleClient.connectionState.value != BleConnectionState.READY) {
+                buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("안경이 연결되어 있지 않습니다."))
+                }
+            } else {
+                pauseContinuousMicForCamera()
+                bleClient.sendFrame(GlassesCommands.toggleVideoRecording())
+                delay(500L)
+                pausedMicForCamera = false
+                buildJsonObject {
+                    put("ok", JsonPrimitive(true))
+                    put("message", JsonPrimitive("안경 동영상 녹화를 시작(또는 전환)했습니다."))
+                }
+            }
         }
 
         else -> buildJsonObject {
@@ -868,15 +2729,53 @@ class GlassSessionService : Service() {
             turnSnapshotPath = file.absolutePath
             liveProvider.sendImageJpeg(bytes)
             liveProvider.sendTextPrompt("방금 첨부한 사진에 대해 간단히 설명하고, 추가 질문이 있으면 답해줘.")
-            SessionStateHolder.update { it.copy(lastSnapshotInfo = "${bytes.size / 1024} KB · 기록 사진 질문") }
+            SessionStateHolder.update { it.copy(statusLine = "기록 사진을 첨부해 질문 중...") }
         }
+    }
+
+    private suspend fun continueExistingSession(sessionId: String) {
+        if (sessionState != SessionState.Idle) {
+            stopRealtimeInternal(sendBleEnd = true)
+            delay(250L)
+        }
+        val history = timelineDb.listBySession(sessionId)
+        currentSessionId = sessionId
+        sessionTurns.clear()
+        history.forEach { e ->
+            sessionTurns.add(
+                LiveChatTurn(
+                    id = "db_${e.id}",
+                    userText = e.userText,
+                    assistantText = e.assistantText,
+                    snapshotPath = e.snapshotPath,
+                    toolBadges = e.toolBadges,
+                )
+            )
+        }
+        val recentLines = history.takeLast(10).mapNotNull { e ->
+            val parts = mutableListOf<String>()
+            if (e.userText.isNotBlank()) parts.add("User: ${e.userText.take(220)}")
+            if (e.assistantText.isNotBlank()) parts.add("Assistant: ${e.assistantText.take(280)}")
+            parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        }.joinToString("\n")
+        pendingResumeContext = recentLines.ifBlank { null }
+        SessionStateHolder.update {
+            it.copy(
+                currentSessionId = sessionId,
+                currentSessionTurns = sessionTurns.toList(),
+                lastUserTranscript = "",
+                lastAssistantTranscript = "",
+                lastSnapshotInfo = null,
+            )
+        }
+        dispatchTrigger(TriggerInput.AiButtonSingle)
     }
 
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && sessionState != SessionState.Idle) {
-                delay(2_200L)
+                delay(2_000L)
                 if (bleClient.connectionState.value == BleConnectionState.READY) {
                     bleClient.sendFrame(GlassesCommands.heartbeat())
                 }
@@ -922,13 +2821,15 @@ class GlassSessionService : Service() {
 
         if (user.isEmpty() && assistant.isEmpty() && snap == null) return
 
+        val sid = currentSessionId.ifBlank { "sess_${System.currentTimeMillis()}".also { currentSessionId = it } }
         val mode = when {
             sessionState == SessionState.Translating -> "translate"
             snap != null -> "snapshot"
             else -> "live"
         }
-        timelineDb.insert(
+        val rowId = timelineDb.insert(
             TimelineEntry(
+                sessionId = sid,
                 timestampMs = System.currentTimeMillis(),
                 mode = mode,
                 userText = user,
@@ -937,6 +2838,23 @@ class GlassSessionService : Service() {
                 toolBadges = badges,
             )
         )
+        sessionTurns.add(
+            LiveChatTurn(
+                id = "t_$rowId",
+                userText = user,
+                assistantText = assistant,
+                snapshotPath = snap,
+                toolBadges = badges,
+            )
+        )
+        SessionStateHolder.update {
+            it.copy(
+                currentSessionId = sid,
+                currentSessionTurns = sessionTurns.toList(),
+                lastUserTranscript = "",
+                lastAssistantTranscript = "",
+            )
+        }
         refreshLocalStoresInUi()
     }
 
@@ -948,6 +2866,54 @@ class GlassSessionService : Service() {
         return out
     }
 
+    private fun snapshotDir(): File = getExternalFilesDir("snapshots") ?: filesDir
+
+    /** Whether a tool snapshot travels inside the function response (the default) or as a realtime frame. */
+    private fun snapshotInToolResponse(): Boolean =
+        prefs.snapshotDelivery !in setOf("client_content", "realtime", "realtime_delay")
+
+    /** Copies [src] into the shared gallery (Pictures/OpenLens), out of reach of the retention sweep. */
+    private fun copySnapshotToGallery(src: File): Boolean = runCatching {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "OpenLens_${src.nameWithoutExtension.removePrefix("snap_")}.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/OpenLens")
+        }
+        values.put(MediaStore.Images.Media.IS_PENDING, 1)
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("insert refused")
+        try {
+            contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } } ?: error("no output stream")
+            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        } catch (t: Throwable) {
+            // Do not leave an empty gallery entry behind.
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw t
+        }
+        Log.i(TAG, "Kept ${src.name} in the gallery")
+        true
+    }.onFailure { Log.w(TAG, "Keeping ${src.name} failed: ${it.message}") }.getOrDefault(false)
+
+    /**
+     * Deletes plain snapshots older than the retention period. Snapshots saved as a note, and copies
+     * kept in the gallery, are not touched.
+     */
+    private fun pruneOldSnapshots() {
+        val days = prefs.snapshotRetentionDays
+        if (days <= 0) return
+        scope.launch(Dispatchers.IO) {
+            val notes = runCatching { timelineDb.noteSnapshotPaths() }.getOrNull() ?: return@launch
+            val cutoff = System.currentTimeMillis() - days * 86_400_000L
+            val removed = snapshotDir().listFiles { f ->
+                f.name.startsWith("snap_") && f.extension.equals("jpg", ignoreCase = true) &&
+                    f.lastModified() in 1 until cutoff && f.absolutePath !in notes
+            }.orEmpty().count { it.delete() }
+            if (removed > 0) {
+                Log.i(TAG, "Retention sweep: deleted $removed snapshot(s) older than $days day(s)")
+                refreshLocalStoresInUi()
+            }
+        }
+    }
+
     private fun refreshLocalStoresInUi() {
         val dir = getExternalFilesDir("snapshots") ?: filesDir
         val snaps = dir.listFiles { f -> f.extension.equals("jpg", ignoreCase = true) }
@@ -956,6 +2922,7 @@ class GlassSessionService : Service() {
         SessionStateHolder.update {
             it.copy(
                 timelineEntries = timelineDb.listRecent(),
+                timelineSessions = timelineDb.listSessions(),
                 snapshotFiles = snaps,
             )
         }
@@ -963,7 +2930,7 @@ class GlassSessionService : Service() {
 
     private fun currentRemapConfig(): ButtonRemapConfig = ButtonRemapConfig(
         aiSingleIdle = parseRemap(prefs.remapAiSingleIdle, RemapAction.START_VOICE_LIVE),
-        aiSingleActive = parseRemap(prefs.remapAiSingleActive, RemapAction.STOP_OR_INTERRUPT),
+        aiSingleActive = parseRemap(prefs.remapAiSingleActive, RemapAction.STOP_SESSION),
         aiDouble = parseRemap(prefs.remapAiDouble, RemapAction.CAPTURE_SNAPSHOT_AND_ASK),
         wakeWord = parseRemap(prefs.remapWakeWord, RemapAction.START_VOICE_LIVE),
         quietMode = prefs.quietMode,
@@ -982,7 +2949,7 @@ class GlassSessionService : Service() {
                 statusLine = when (state) {
                     SessionState.Idle -> if (it.connected) "안경 연결됨 · AI 버튼 1회로 시작" else it.statusLine
                     SessionState.Listening -> "듣는 중 · 말씀하세요"
-                    SessionState.Speaking -> "답변 중 · 말하거나 버튼 1회로 끊기"
+                    SessionState.Speaking -> "답변 중 · 버튼 1회로 종료"
                     SessionState.Translating -> "동시통역 실행 중"
                     SessionState.LiveVision -> "연속 시야(RTSP) 대화 중"
                 }
@@ -1000,6 +2967,7 @@ class GlassSessionService : Service() {
     private fun toolBadgeLabel(name: String): String = when (name) {
         "capture_snapshot", "take_photo" -> "시각 스냅샷"
         "start_live_vision", "stop_live_vision" -> "연속 시야"
+        "web_search" -> "웹 검색"
         "start_navigation" -> "길안내"
         "save_note" -> "메모 저장"
         "add_calendar_event" -> "일정 추가"
@@ -1007,14 +2975,16 @@ class GlassSessionService : Service() {
         else -> name
     }
 
-    private fun formatMediaCount(raw: ByteArray): String {
-        if (raw.size >= 7) {
-            val photos = (raw[1].toInt() and 0xFF) or ((raw[2].toInt() and 0xFF) shl 8)
-            val videos = (raw[3].toInt() and 0xFF) or ((raw[4].toInt() and 0xFF) shl 8)
-            val audios = (raw[5].toInt() and 0xFF) or ((raw[6].toInt() and 0xFF) shl 8)
-            return "사진 ${photos} · 영상 ${videos} · 녹음 ${audios}"
+    private fun pcmPeak16(pcm: ByteArray): Int {
+        var peak = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val v = (pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)
+            val a = if (v < 0) -v else v
+            if (a > peak) peak = a
+            i += 2
         }
-        return "조회 완료 (${raw.size}B)"
+        return peak
     }
 
     private fun appendTranscript(buf: StringBuilder, piece: String) {
@@ -1029,6 +2999,7 @@ class GlassSessionService : Service() {
         stopRealtimeInternal(sendBleEnd = false)
         bleClient.stopScan()
         bleClient.disconnect()
+        rtspP2pConnector.disconnect()
         rtspBinder.disconnect()
         SessionStateHolder.update {
             it.copy(
@@ -1064,6 +3035,21 @@ class GlassSessionService : Service() {
         nm.createNotificationChannel(ch)
     }
 
+    /**
+     * Asks for the `microphone` foreground-service type when the service does not hold it yet
+     * (it was started from the background). See [MicGrantActivity].
+     */
+    private fun requestMicrophoneGrant() {
+        if (fgsMicrophoneType || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !localMic.hasPermission()) return
+        runCatching {
+            startActivity(
+                Intent(this, MicGrantActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            )
+            Log.i(TAG, "Requested the microphone type through MicGrantActivity")
+        }.onFailure { Log.w(TAG, "MicGrantActivity could not be started: ${it.message}") }
+    }
+
     private fun ensureForeground(contentText: String) {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1088,6 +3074,25 @@ class GlassSessionService : Service() {
         } else {
             0
         }
+        // The phone microphone (live vision) only delivers audio with the screen off or the app in
+        // the background while this service also holds the `microphone` type. The system grants
+        // that type only when the service was (re)started while the app was visible; a start from
+        // the background (glasses appearing) is refused, and then the service runs without it until
+        // the app is opened once.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && localMic.hasPermission()) {
+            val withMic = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            val granted = runCatching { ServiceCompat.startForeground(this, NOTIF_ID, notif, withMic) }.isSuccess
+            if (granted) {
+                if (!fgsMicrophoneType) Log.i(TAG, "Foreground service now holds the microphone type")
+                fgsMicrophoneType = true
+                return
+            }
+            if (fgsMicrophoneType) {
+                // Keep the type we already hold; only the notification text changes.
+                runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, notif) }
+                return
+            }
+        }
         runCatching {
             ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
         }.onFailure {
@@ -1100,6 +3105,47 @@ class GlassSessionService : Service() {
         private const val CHANNEL_ID = "openlens_session"
         private const val NOTIF_ID = 1001
         private const val SILENCE_TIMEOUT_MS = 60_000L
+        /** How long to wait for a non-silent RTSP audio track before falling back to another mic. */
+        private const val RTSP_MIC_DECISION_MS = 3_500L
+        /** Peak (16-bit) below this is digital silence, i.e. a placeholder track rather than a microphone. */
+        private const val RTSP_MIC_MIN_PEAK = 8
+        /** `0x0B` is acknowledged in 50-75 ms; a snapshot sent 176 ms after it was accepted on the device. */
+        private const val MIC_STOP_SETTLE_MS = 150L
+        private const val RTSP_SNAPSHOT_MAX_AGE_MS = 2_500L
+        /** How long a chunk transfer may run before its chunks count as strays. */
+        private const val SNAPSHOT_TRANSFER_WINDOW_MS = 10_000L
+        /** Longest silence between two chunks of a running transfer. */
+        private const val SNAPSHOT_CHUNK_GAP_MS = 4_000L
+        /** A chunk normally answers in 50-80 ms. */
+        private const val SNAPSHOT_CHUNK_STALL_MS = 600L
+        private const val SNAPSHOT_CHUNK_RETRIES = 5
+        /** Pause before a failed capture is retried (the camera stays locked for under a second). */
+        private const val SNAPSHOT_RETRY_DELAY_MS = 900L
+        /** capture_snapshot waits this long: capture 2.4 s + transfer 4.5 s, twice if retried. */
+        private const val SNAPSHOT_TOOL_WAIT_MS = 15_000L
+        /** A second capture_snapshot this soon after a delivered photo reuses that photo. */
+        private const val SNAPSHOT_REPEAT_GUARD_MS = 4_000L
+        /** "realtime_delay" delivery: pause between the realtime frame and the tool response. */
+        private const val SNAPSHOT_FRAME_SETTLE_MS = 1_200L
+
+        /** BLE vision loop frames: quality 4 is 640x480, about 28 KB, 1.9 s to transfer. */
+        private const val VISION_LOOP_QUALITY = 4
+        private const val VISION_GAP_IDLE_MS = 4_000L
+        private const val VISION_GAP_WHILE_MODEL_TALKS_MS = 1_500L
+        private const val VISION_GAP_MAX_MS = 12_000L
+        private const val VISION_USER_QUIET_MS = 1_200L
+        /** 16-bit peak above which a glasses-mic frame counts as speech (about -18 dBFS). */
+        private const val USER_VOICE_PEAK = 4_000
+
+        private const val ORPHAN_SNAPSHOT_WINDOW_MS = 4_000L
+
+        private const val CLASSIC_AUTH_CHECK_MS = 800L
+        private const val CLASSIC_DROP_CHECK_MS = 1_500L
+        private const val CLASSIC_RECHECK_MS = 4_000L
+        private const val CLASSIC_ENABLE_MIN_GAP_MS = 8_000L
+        private const val CLASSIC_ENABLE_WINDOW_MS = 10 * 60_000L
+        private const val CLASSIC_ENABLE_MAX = 3
+        private const val RTSP_SNAPSHOT_WAIT_MS = 3_000L
 
         const val ACTION_CONNECT = "io.hyeok.openlens.action.CONNECT"
         const val ACTION_DISCONNECT = "io.hyeok.openlens.action.DISCONNECT"
@@ -1111,26 +3157,81 @@ class GlassSessionService : Service() {
         const val ACTION_CAPTURE_SNAPSHOT = "io.hyeok.openlens.action.CAPTURE_SNAPSHOT"
         const val ACTION_TOGGLE_VISION = "io.hyeok.openlens.action.TOGGLE_VISION"
         const val ACTION_ASK_SNAPSHOT_FILE = "io.hyeok.openlens.action.ASK_SNAPSHOT_FILE"
+        const val ACTION_CONTINUE_SESSION = "io.hyeok.openlens.action.CONTINUE_SESSION"
         const val ACTION_REFRESH_MEDIA = "io.hyeok.openlens.action.REFRESH_MEDIA"
         const val ACTION_SET_WAKEWORD = "io.hyeok.openlens.action.SET_WAKEWORD"
         const val ACTION_REFRESH_CONFIG = "io.hyeok.openlens.action.REFRESH_CONFIG"
+        const val ACTION_MIGRATE_USER_BIND = "io.hyeok.openlens.action.MIGRATE_USER_BIND"
+        const val ACTION_DEBUG_BLE = "io.hyeok.openlens.action.DEBUG_BLE"
+        const val ACTION_DEBUG_SAY = "io.hyeok.openlens.action.DEBUG_SAY"
+        const val EXTRA_DEBUG_TEXT = "extra_debug_text"
 
         const val EXTRA_MAC = "extra_mac"
         const val EXTRA_BOOL = "extra_bool"
         const val EXTRA_PATH = "extra_path"
+        const val EXTRA_SESSION_ID = "extra_session_id"
+        const val EXTRA_OLD_BIND_ID = "extra_old_bind_id"
+        const val EXTRA_DEBUG_HEX = "extra_debug_hex"
 
-        private const val DEFAULT_SYSTEM_INSTRUCTION =
-            "You are a concise, natural voice assistant running on open-ear smart glasses. " +
-                "Reply in the user's language (default Korean) in 1-2 short spoken sentences without markdown or bullet points. " +
-                "If the user asks about what they are looking at and no image was just sent, call capture_snapshot first. " +
-                "If the user asks for continuous visual guidance, call start_live_vision."
+        /** Lower start-of-speech sensitivity: fewer echo-triggered barge-ins, voice barge-in still works. */
+        internal const val START_SENSITIVITY = "START_SENSITIVITY_LOW"
+
+        internal const val DEFAULT_SYSTEM_INSTRUCTION =
+            """You are OpenLens, an AI assistant running directly on the user's open-ear smart glasses (first-person POV camera, temple open-ear speakers, microphone, paired to an Android device kept in the user's pocket).
+The user is wearing the glasses hands-free and cannot look at a phone screen.
+
+[CAMERA & VISION RULES]
+1. The glasses camera is OFF between photos. You see ONLY the still images that have actually arrived, and each one shows a single past instant, not the present. The user turns their head and walks around all the time.
+2. NEVER say "카메라가 꺼져 있어서 안 보여요", "카메라를 켤게요", "한번 볼게요", or "사진을 찍을게요" without ACTUALLY invoking the function call in the SAME turn. Spoken words do NOT activate hardware; only calling the tool does. Do not speak before the tool call: call it first, then answer once.
+3. NEVER guess what is in front of the user, and never describe an older photo as if it were the current view. If no image has arrived for this request, do not describe anything: wait for the image.
+4. When to call `capture_snapshot` (exactly ONE call per user request, and only while continuous live vision is off; with live vision on you already see the current view):
+   - The user asks about something in front of them right now: what is this, read or translate this, how does it look, what do you see, where am I, "봐 봐", "찍어 봐", or "이거/저거/여기" pointing at the surroundings.
+   - Every NEW visual question gets a NEW photo, even shortly after an earlier one and even if the scene is probably the same, because an earlier photo is stale. The only exception is a follow-up that is explicitly about the photo you already described ("그 사진에서", "아까 그거", "거기 적힌 거 다시 읽어 줘").
+   - Do NOT call it for requests that need no eyes: small talk, knowledge, opinions, math, weather, notes, navigation, smart home.
+   - Never call it twice for one request and never call it again on your own after answering. If it returns ok=false, do not retry: say in one short sentence that the photo failed and ask the user to say it again.
+5. Tool selection:
+   - A visual question about the current scene -> `capture_snapshot` (once).
+   - Continuous live video / "실시간 영상 켜줘" / "카메라 켜줘" / "계속 보면서 설명해줘" / "연속 시야" / walking or cooking guidance -> call `start_live_vision` immediately.
+   - Stop live view / "카메라 꺼줘" / "연속 시야 꺼줘" -> call `stop_live_vision`.
+   - Save full 8MP photo to glasses storage / "사진 찍어줘" -> call `take_photo`.
+   - Keep the snapshot you just looked at / "이 사진 보관해 줘" / "방금 거 저장해 둬" -> call `keep_snapshot`.
+   - Record video to glasses storage / "동영상 찍어줘" / "녹화해줘" -> call `start_video`.
+   - Navigation / notes / calendar / smart home -> call `start_navigation`, `save_note`, `add_calendar_event`, `trigger_ha_webhook`."""
+
+        /** Spoken-style section; [detail] is "brief" | "normal" | "detailed", [pace] "normal" | "fast" | "very_fast". */
+        internal fun spokenStyleInstruction(detail: String, pace: String): String = buildString {
+            append("[SMART GLASSES SPOKEN STYLE]\n")
+            append("- Reply in the user's language (default Korean) in natural spoken sentences.\n")
+            when (detail) {
+                "brief" -> append("- Length: 1-2 short sentences. Lead with the answer.\n")
+                "normal" -> append("- Length: 2-4 sentences. Lead with the answer, then the most useful detail.\n")
+                else -> {
+                    append("- When describing what you see: give a rich, concrete description in about 4-7 sentences. Start with the main subject, then the details that matter: text you can read (quote it exactly), colors, counts, brands and models, where things are, what people are doing, and anything unusual or useful to know.\n")
+                    append("- For other questions: 2-5 sentences with the key facts and one useful extra detail.\n")
+                    append("- Do not pad: no filler, no repeating the question, no offers of further help, and no asking back when you can simply describe.\n")
+                }
+            }
+            when (pace) {
+                "fast" -> append("- Speaking pace: clearly faster than your default. Talk briskly and energetically, with no long pauses between sentences.\n")
+                "very_fast" -> append("- Speaking pace: very fast, like a quick-talking news anchor, while keeping every word clear. No pauses between sentences.\n")
+            }
+            append("- Never use markdown, bullet points, asterisks, emojis, or raw URLs.\n")
+            append("- Describe POV visuals using natural spatial directions (\"바로 앞에\", \"왼쪽에\", \"위쪽에\").\n")
+            append("- When reading text from an image, read accurately; if text is too small or blurry, honestly say so and suggest moving slightly closer or turning on continuous vision.")
+        }
+
+        internal const val WEB_SEARCH_TOOL_INSTRUCTION =
+            "When the user asks for real-time or up-to-date information (weather, news, prices, schedules, scores, or facts you are unsure about), call web_search first."
 
         fun startForDevice(context: Context, mac: String) {
             val intent = Intent(context, GlassSessionService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_MAC, mac.uppercase())
             }
-            ContextCompat.startForegroundService(context, intent)
+            // From the background the system may refuse this start; that must not take the process down
+            // (the next presence event or opening the app starts the service instead).
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { Log.w(TAG, "Session service start refused: ${it.message}") }
         }
 
         fun stopIfDevice(context: Context, mac: String) {
@@ -1140,6 +3241,10 @@ class GlassSessionService : Service() {
             }
             runCatching { context.startService(intent) }
         }
+
+        fun hasAutoTicketProvider(): Boolean = runCatching {
+            ServiceLoader.load(TicketProviderFactory::class.java).iterator().hasNext()
+        }.getOrDefault(false)
 
         @SuppressLint("MissingPermission")
         fun bondedDevices(context: Context): List<ScannedGlass> {

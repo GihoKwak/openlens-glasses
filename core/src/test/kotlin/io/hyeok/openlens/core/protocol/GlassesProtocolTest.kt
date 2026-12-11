@@ -32,11 +32,32 @@ class GlassesProtocolTest {
 
     @Test
     fun `camera command builders`() {
-        assertEquals("0201060404", GlassesCommands.captureSnapshot().payload.toHex())
+        assertEquals("020101", GlassesCommands.takePhoto().payload.toHex())
+        assertEquals("020119", GlassesCommands.takePhotoInChat().payload.toHex())
+        assertEquals("0201060606", GlassesCommands.captureSnapshot().payload.toHex())
+        assertEquals("02011a0606", GlassesCommands.captureSnapshotInChat().payload.toHex())
+        assertEquals("020b0505", GlassesCommands.setSnapshotQuality().payload.toHex())
+        assertEquals("02010701", GlassesCommands.startContinuousAiVoice().payload.toHex())
+        assertEquals("02010b", GlassesCommands.stopAiVoice().payload.toHex())
         assertEquals("02011402", GlassesCommands.startRtspSoftAp().payload.toHex())
         assertEquals("02011501", GlassesCommands.stopWifi().payload.toHex())
+        assertEquals("0401", GlassesCommands.rtspHeartbeat().payload.toHex())
         assertEquals("010201", GlassesCommands.thumbnailChunkRequest(0x0102).payload.toHex())
         assertEquals("01ffff0100", GlassesCommands.thumbnailStreamRequest().payload.toHex())
+
+        val rejected = assertIs<GlassesEvent.CameraResponse>(parse(Cmd.CAMERA, 0x02, 0x01, 0x07, 0x00, 0x06))
+        assertEquals(0x07, rejected.actionSubCmd)
+        assertEquals(0x00, rejected.actionStatus)
+        assertEquals(0x06, rejected.busyType)
+        assertTrue(rejected.isActionRejected)
+
+        val accepted = assertIs<GlassesEvent.CameraResponse>(parse(Cmd.CAMERA, 0x02, 0x01, 0x07, 0x01))
+        assertEquals(0x07, accepted.actionSubCmd)
+        assertFalse(accepted.isActionRejected)
+
+        val acceptedFf = assertIs<GlassesEvent.CameraResponse>(parse(Cmd.CAMERA, 0x02, 0x01, 0x07, 0xFF, 0xFF))
+        assertEquals(0x07, acceptedFf.actionSubCmd)
+        assertFalse(acceptedFf.isActionRejected)
     }
 
     @Test
@@ -44,6 +65,12 @@ class GlassesProtocolTest {
         val ready = assertIs<GlassesEvent.SnapshotReady>(parse(Cmd.NOTIFY, 0x02, 0x00, 0x23, 0x01, 0x00))
         assertFalse(ready.fastMode)
         assertTrue(assertIs<GlassesEvent.SnapshotReady>(parse(Cmd.NOTIFY, 0x02, 0x00, 0x23, 0x01, 0x00, 0x01)).fastMode)
+        assertEquals(0x23, ready.chunkCount)
+        assertFalse(ready.captureFailed)
+        // Measured on firmware 1.00.06 when a capture produced no image.
+        val failed = assertIs<GlassesEvent.SnapshotReady>(parse(Cmd.NOTIFY, 0x02, 0x00, 0x00, 0xFF, 0x01))
+        assertEquals(0, failed.chunkCount)
+        assertTrue(failed.captureFailed)
 
         val jpeg = bytesOf(0xFF, 0xD8) + ByteArray(2500) { (it % 251).toByte() } + bytesOf(0xFF, 0xD9)
         val parts = listOf(jpeg.copyOfRange(0, 1013), jpeg.copyOfRange(1013, 2026), jpeg.copyOfRange(2026, jpeg.size))
@@ -96,6 +123,23 @@ class GlassesProtocolTest {
         assertEquals(GlassesEvent.BatteryChanged(85, true), parse(Cmd.NOTIFY, 0x05, 85, 0x01))
         assertEquals(GlassesEvent.ShortcutTriggered(0x1A, 3), parse(Cmd.NOTIFY, 0x1A, 0x03))
         assertEquals(GlassesEvent.InitialState(1), parse(Cmd.NOTIFY, 0x26, 0x01))
+        assertTrue(assertIs<GlassesEvent.InitialState>(parse(Cmd.NOTIFY, 0x26, 0x01)).isBleEncrypted)
+        assertFalse(assertIs<GlassesEvent.InitialState>(parse(Cmd.NOTIFY, 0x26, 0x00)).isBleEncrypted)
+
+        assertEquals("010100", GlassesCommands.linkSecurityQuery().payload.toHex())
+        assertEquals("020200", GlassesCommands.requestLinkSecurity().payload.toHex())
+        val sec = assertIs<GlassesEvent.LinkSecurity>(parse(Cmd.LINK_SECURITY, 0x01, 0x01, 0x00))
+        assertEquals(0x01, sec.op)
+        assertEquals(0x00, sec.status)
+
+        assertEquals("01", GlassesCommands.userBindRead().payload.toHex())
+        assertEquals("0203616263", GlassesCommands.userBindWrite("abc").payload.toHex())
+        assertEquals("0303616263", GlassesCommands.userBindVerify("abc").payload.toHex())
+        assertEquals("04", GlassesCommands.userBindClear().payload.toHex())
+        val ubRead = assertIs<GlassesEvent.UserBind>(parse(Cmd.USER_BIND, 0x01, 0x03, 'a'.code, 'b'.code, 'c'.code))
+        assertEquals("abc", ubRead.userId)
+        val ubChk = assertIs<GlassesEvent.UserBind>(parse(Cmd.USER_BIND, 0x03, 0x01))
+        assertEquals(0x01, ubChk.status)
         val ip = assertIs<GlassesEvent.WifiIp>(parse(Cmd.NOTIFY, 0x08, 192, 168, 4, 1))
         assertEquals("rtsp://192.168.4.1:8554/ch0", ip.rtspUrl)
         assertIs<GlassesEvent.UnknownNotification>(parse(Cmd.NOTIFY, 0x7F))
@@ -116,5 +160,47 @@ class GlassesProtocolTest {
         ).version)
         assertEquals(GlassesEvent.AuthResult(true), parse(Cmd.AUTH, 0x02, 0x01))
         assertIs<GlassesEvent.Unknown>(parse(0x99))
+    }
+
+    @Test
+    fun `classic bluetooth state and pending media count are parsed`() {
+        val afterBoot = assertIs<GlassesEvent.ClassicBtState>(parse(Cmd.CLASSIC_BT, 0x01, 0x01, 0x02, 0x00))
+        assertEquals(true, afterBoot.switchOn)
+        assertEquals(false, afterBoot.connected)
+        val dropped = assertIs<GlassesEvent.ClassicBtState>(parse(Cmd.CLASSIC_BT, 0x01, 0x02, 0x02))
+        assertEquals(false, dropped.switchOn)
+        val setAck = assertIs<GlassesEvent.ClassicBtState>(parse(Cmd.CLASSIC_BT, 0x02, 0x01, 0x00))
+        assertEquals(2, setAck.op)
+        assertEquals(null, setAck.switchOn)
+        assertEquals(2, assertIs<GlassesEvent.ClassicBtState>(parse(Cmd.CLASSIC_BT, 0x02, 0x01)).op)
+        assertIs<GlassesEvent.Malformed>(parse(Cmd.CLASSIC_BT, 0x01, 0x01))
+
+        assertEquals(listOf(0x49, 0x01, 0x00), GlassesCommands.classicBtQuery().payloadWithCmd())
+        assertEquals(listOf(0x49, 0x02, 0x01), GlassesCommands.classicBtEnable().payloadWithCmd())
+        assertEquals(listOf(0x41, 0x02, 0x04), GlassesCommands.mediaCountQuery().payloadWithCmd())
+
+        val media = assertIs<GlassesEvent.MediaCount>(
+            parse(Cmd.CAMERA, 0x02, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00)
+        )
+        assertEquals(listOf(5, 0, 0), media.counts)
+        assertEquals(5, media.total)
+        // An ordinary action reply must still be a CameraResponse.
+        assertIs<GlassesEvent.CameraResponse>(parse(Cmd.CAMERA, 0x02, 0x01, 0x06, 0xFF, 0xFF))
+    }
+
+    private fun BleFrame.payloadWithCmd(): List<Int> = listOf(cmd) + payload.map { it.toInt() and 0xFF }
+
+    @Test
+    fun `assembler ignores stray chunks and still re-requests a lost first chunk`() {
+        val a = SnapshotAssembler()
+        // An index beyond the announced total is not part of this image.
+        assertNull(a.offer(GlassesEvent.ThumbnailChunk(0, 3, 0xFFFF, byteArrayOf(9))))
+        assertEquals(0, a.receivedChunks)
+        // Chunk 0 lost in a streamed transfer: it must stay on the re-request list.
+        assertNull(a.offer(GlassesEvent.ThumbnailChunk(0, 3, 1, byteArrayOf(2))))
+        assertNull(a.offer(GlassesEvent.ThumbnailChunk(0, 3, 2, byteArrayOf(3))))
+        assertEquals(listOf(0), a.missingIndices())
+        val out = a.offer(GlassesEvent.ThumbnailChunk(0, 3, 0, byteArrayOf(1)))
+        assertTrue(out != null && out.contentEquals(byteArrayOf(1, 2, 3)))
     }
 }
