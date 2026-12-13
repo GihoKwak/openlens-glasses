@@ -29,13 +29,14 @@ jobs:
         run: ./gradlew :core:test -PpublicRelease=true --console=plain
 
       - name: Decode release keystore (if configured)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/openlens-release.jks"
-          echo "OPENLENS_KEYSTORE_PATH=${{ runner.temp }}/openlens-release.jks" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/openlens-release.jks"
+            echo "OPENLENS_KEYSTORE_PATH=${{ runner.temp }}/openlens-release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Build clean public Release APK
         env:
