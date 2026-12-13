@@ -28,9 +28,10 @@ class SecurePreferences(context: Context) {
         get() = getSecret(KEY_MANUAL_TICKET)
         set(value) = putSecret(KEY_MANUAL_TICKET, value)
 
-    var haWebhookToken: String
-        get() = getSecret(KEY_HA_TOKEN)
-        set(value) = putSecret(KEY_HA_TOKEN, value)
+    /** Separate cache slot used only by external auto TicketProvider plugins (never treated as a manual ticket). */
+    var autoTicketCacheJson: String
+        get() = getSecret(KEY_AUTO_TICKET_CACHE)
+        set(value) = putSecret(KEY_AUTO_TICKET_CACHE, value)
 
     // --- General settings ---
     var savedDeviceMac: String
@@ -54,7 +55,7 @@ class SecurePreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_VOICE_NAME, value).apply()
 
     var translateTargetLang: String
-        get() = prefs.getString(KEY_TRANSLATE_LANG, "ko") ?: "ko"
+        get() = prefs.getString(KEY_TRANSLATE_LANG, defaultTranslateLang()) ?: defaultTranslateLang()
         set(value) = prefs.edit().putString(KEY_TRANSLATE_LANG, value).apply()
 
     var wakeWordEnabled: Boolean
@@ -69,6 +70,14 @@ class SecurePreferences(context: Context) {
     var autoWakeOnConnect: Boolean
         get() = prefs.getBoolean(KEY_AUTO_WAKE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_WAKE, value).apply()
+
+    var onboardingCompleted: Boolean
+        get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
+
+    var starPromptDismissed: Boolean
+        get() = prefs.getBoolean(KEY_STAR_PROMPT_DISMISSED, false)
+        set(value) = prefs.edit().putBoolean(KEY_STAR_PROMPT_DISMISSED, value).apply()
 
     /** Whether Live sessions include the Google Search tool (user setting; never changed automatically). */
     var liveGoogleSearch: Boolean
@@ -129,10 +138,6 @@ class SecurePreferences(context: Context) {
     var bleBoostForSnapshot: Boolean
         get() = prefs.getBoolean(KEY_BLE_BOOST, false)
         set(value) = prefs.edit().putBoolean(KEY_BLE_BOOST, value).apply()
-
-    var haWebhookUrl: String
-        get() = prefs.getString(KEY_HA_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_HA_URL, value).apply()
 
     /** Local user-binding ID presented via `0x71 [03]` / `[02]` after `0x72` auth. */
     var glassesBindId: String
@@ -215,9 +220,12 @@ class SecurePreferences(context: Context) {
         const val DEFAULT_TRANSLATE_MODEL = "gemini-4-live-translate"
         const val DEFAULT_GLASSES_BIND_ID = "openlens0000000001"
 
+        fun defaultTranslateLang(): String =
+            if (java.util.Locale.getDefault().language == "ko") "ko" else "en"
+
         private const val KEY_API_KEY = "sec_api_key"
         private const val KEY_MANUAL_TICKET = "sec_manual_ticket"
-        private const val KEY_HA_TOKEN = "sec_ha_token"
+        private const val KEY_AUTO_TICKET_CACHE = "sec_auto_ticket_cache"
         private const val KEY_DEVICE_MAC = "device_mac"
         private const val KEY_LIVE_GOOGLE_SEARCH = "live_google_search"
         private const val KEY_LIVE_PROACTIVE_VIDEO = "live_proactive_video"
@@ -237,7 +245,8 @@ class SecurePreferences(context: Context) {
         private const val KEY_WAKE_WORD = "wake_word"
         private const val KEY_QUIET_MODE = "quiet_mode"
         private const val KEY_AUTO_WAKE = "auto_wake"
-        private const val KEY_HA_URL = "ha_url"
+        private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_STAR_PROMPT_DISMISSED = "star_prompt_dismissed"
         private const val KEY_GLASSES_BIND_ID = "glasses_bind_id"
         private const val KEY_REMAP_SINGLE_IDLE = "remap_single_idle"
         private const val KEY_REMAP_SINGLE_ACTIVE = "remap_single_active"

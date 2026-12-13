@@ -52,6 +52,8 @@ data class ScannedGlass(
     val name: String,
     val mac: String,
     val rssi: Int,
+    /** True when the advertisement carried the OpenLens control service UUID. */
+    val advertisesService: Boolean = false,
 )
 
 enum class BleConnectionState {
@@ -86,8 +88,10 @@ class BleGlassesClient(
     private val _scanned = MutableStateFlow<List<ScannedGlass>>(emptyList())
     val scannedDevices: StateFlow<List<ScannedGlass>> = _scanned.asStateFlow()
 
+    private val reassemblerLock = Any()
     private val reassembler = FrameReassembler(verifyCrc = true)
     private val txMutex = Mutex()
+    val reassemblerCrcErrors: Int get() = synchronized(reassemblerLock) { reassembler.crcErrors }
 
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var highThroughput = false
@@ -107,7 +111,8 @@ class BleGlassesClient(
                 val dev = result.device ?: return
                 val mac = dev.address ?: return
                 val name = result.scanRecord?.deviceName ?: dev.name ?: "Smart Glasses"
-                found[mac] = ScannedGlass(name = name, mac = mac, rssi = result.rssi)
+                val ours = result.scanRecord?.serviceUuids?.any { it.uuid == SVC_UUID } == true
+                found[mac] = ScannedGlass(name = name, mac = mac, rssi = result.rssi, advertisesService = ours)
                 _scanned.value = found.values.sortedByDescending { it.rssi }
             }
         }
@@ -135,9 +140,17 @@ class BleGlassesClient(
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
-                val name = result.scanRecord?.deviceName ?: dev.name ?: return
-                if (name.isBlank()) return
-                found[dev.address] = ScannedGlass(name = name, mac = dev.address, rssi = result.rssi)
+                val mac = dev.address ?: return
+                val ours = result.scanRecord?.serviceUuids?.any { it.uuid == SVC_UUID } == true
+                val name = result.scanRecord?.deviceName ?: dev.name
+                // Nameless adverts are noise, unless they carry our service UUID.
+                if (name.isNullOrBlank() && !ours) return
+                found[mac] = ScannedGlass(
+                    name = name.orEmpty(),
+                    mac = mac,
+                    rssi = result.rssi,
+                    advertisesService = ours,
+                )
                 _scanned.value = found.values.sortedByDescending { it.rssi }
             }
         }
@@ -293,7 +306,7 @@ class BleGlassesClient(
         val gen = ++connectGeneration
         attempt++
         _connectionState.value = BleConnectionState.CONNECTING
-        reassembler.reset()
+        synchronized(reassemblerLock) { reassembler.reset() }
         negotiatedMtu = 23
         Log.i(TAG, "Opening GATT to $mac (attempt $attempt/$MAX_ATTEMPTS)")
 
@@ -330,7 +343,7 @@ class BleGlassesClient(
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     val wasReady = _connectionState.value == BleConnectionState.READY
                     writeChr = null
-                    reassembler.reset()
+                    synchronized(reassemblerLock) { reassembler.reset() }
                     runCatching { g.close() }
                     if (gatt === g) gatt = null
                     if (!wasReady && status != BluetoothGatt.GATT_SUCCESS && attempt < MAX_ATTEMPTS) {
@@ -495,7 +508,7 @@ class BleGlassesClient(
         val g = gatt
         gatt = null
         writeChr = null
-        reassembler.reset()
+        synchronized(reassemblerLock) { reassembler.reset() }
         if (g != null) {
             runCatching { g.disconnect() }
             runCatching { g.close() }
@@ -511,7 +524,17 @@ class BleGlassesClient(
     }
 
     private fun handleIncomingBytes(chunk: ByteArray) {
-        val decoded = reassembler.feed(chunk)
+        val prevCrc: Int
+        val nowCrc: Int
+        val decoded = synchronized(reassemblerLock) {
+            prevCrc = reassembler.crcErrors
+            val frames = reassembler.feed(chunk)
+            nowCrc = reassembler.crcErrors
+            frames
+        }
+        if (nowCrc > prevCrc) {
+            Log.w(TAG, "BLE RX FrameReassembler CRC error (+${nowCrc - prevCrc}, total=$nowCrc, chunkLen=${chunk.size})")
+        }
         for (frame in decoded) {
             if (BuildConfig.DEBUG && frame.cmd != Cmd.AUDIO && frame.cmd != Cmd.THUMBNAIL) {
                 Log.d(TAG, "BLE RX cmd=0x%02x (%dB): %s".format(

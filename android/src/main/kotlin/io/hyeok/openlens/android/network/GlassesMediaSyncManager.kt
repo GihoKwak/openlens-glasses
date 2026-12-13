@@ -41,6 +41,12 @@ class GlassesMediaSyncManager(
         glassesIp: String,
         onProgress: (MediaSyncProgress) -> Unit,
     ): MediaSyncProgress = withContext(Dispatchers.IO) {
+        if (!glassesIp.matches(Regex("^192\\.168\\.(49|0)\\.\\d{1,3}$"))) {
+            return@withContext MediaSyncProgress(
+                running = false,
+                phase = "안경 로컬 주소가 올바르지 않아요"
+            )
+        }
         val baseUrl = "http://$glassesIp/files"
         onProgress(MediaSyncProgress(running = true, phase = "안경 파일 목록 조회 중 ($glassesIp)..."))
 
@@ -124,12 +130,17 @@ class GlassesMediaSyncManager(
     }
 
     private fun downloadAndSaveOne(baseUrl: String, fileName: String, tempDir: File): Boolean {
-        val url = "$baseUrl/$fileName"
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        val displayName = if (fileName.startsWith("OpenLens_", ignoreCase = true)) {
-            fileName
+        val safeName = File(fileName).name
+        if (safeName.isBlank() || safeName != fileName || safeName.contains("..") || safeName.contains('/') || safeName.contains('\\')) {
+            Log.w(TAG, "Skipping unsafe media filename: $fileName")
+            return false
+        }
+        val url = "$baseUrl/$safeName"
+        val ext = safeName.substringAfterLast('.', "").lowercase()
+        val displayName = if (safeName.startsWith("OpenLens_", ignoreCase = true)) {
+            safeName
         } else {
-            "OpenLens_$fileName"
+            "OpenLens_$safeName"
         }
 
         return runCatching {

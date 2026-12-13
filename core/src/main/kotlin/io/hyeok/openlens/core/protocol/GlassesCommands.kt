@@ -88,12 +88,12 @@ data class ClockTime(val year: Int, val month: Int, val day: Int, val hour: Int,
 
 /** Phone → glasses frame builders (docs/protocol.md §3). */
 object GlassesCommands {
-    /** Max BLE snapshot clarity level (`5` = Detailed; `2` = 384x288, `4` = 640x480). */
     /**
-     * Capture quality for one-off snapshots. Measured on firmware 1.00.06: 5 = 960x720, 6 = 1088x816
-     * (the largest); 7 falls back to 640x480.
+     * Capture quality for one-off snapshots. Measured on firmware 1.00.06:
+     * 4 = 640x480 (~28 KB), 5 = 960x720 (~50-60 KB, max supported by `0x0B` setting),
+     * 6 = 1088x816 (~70-97 KB, too slow over sequential BLE during voice chat).
      */
-    const val DEFAULT_SNAPSHOT_QUALITY = 6
+    const val DEFAULT_SNAPSHOT_QUALITY = 5
 
     /** Value for the stored quality setting (`0x0B`); only 5 has been sent to a device. */
     const val SNAPSHOT_SETTING_QUALITY = 5

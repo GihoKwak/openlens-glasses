@@ -11,7 +11,6 @@ import io.hyeok.openlens.core.session.RemapAction.STOP_OR_INTERRUPT
 import io.hyeok.openlens.core.session.RemapAction.STOP_SESSION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_LIVE_VISION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_TRANSLATE
-import io.hyeok.openlens.core.session.RemapAction.TRIGGER_HA_WEBHOOK
 import io.hyeok.openlens.core.session.SessionEffect.CaptureSnapshot
 import io.hyeok.openlens.core.session.SessionEffect.InterruptPlayback
 import io.hyeok.openlens.core.session.SessionEffect.PlayCue
@@ -20,7 +19,6 @@ import io.hyeok.openlens.core.session.SessionEffect.StartLiveVision
 import io.hyeok.openlens.core.session.SessionEffect.StartRealtime
 import io.hyeok.openlens.core.session.SessionEffect.StopLiveVision
 import io.hyeok.openlens.core.session.SessionEffect.StopRealtime
-import io.hyeok.openlens.core.session.SessionEffect.TriggerHaWebhook
 import io.hyeok.openlens.core.session.SessionState.Idle
 import io.hyeok.openlens.core.session.SessionState.Listening
 import io.hyeok.openlens.core.session.SessionState.LiveVision
@@ -65,8 +63,8 @@ class SessionStateMachineTest {
         val interruptConfig = ButtonRemapConfig(aiSingleActive = STOP_OR_INTERRUPT)
         assertEquals(t(Listening, InterruptPlayback), reduce(Speaking, AiButtonSingle, interruptConfig))
 
-        val remapped = ButtonRemapConfig(aiSingleIdle = TRIGGER_HA_WEBHOOK, aiSingleActive = CAPTURE_SNAPSHOT_DESCRIBE)
-        assertEquals(t(Idle, TriggerHaWebhook, PlayCue(Cues.WEBHOOK)), reduce(Idle, AiButtonSingle, remapped))
+        val remapped = ButtonRemapConfig(aiSingleIdle = SAVE_SNAPSHOT_NOTE, aiSingleActive = CAPTURE_SNAPSHOT_DESCRIBE)
+        assertEquals(t(Idle, CaptureSnapshot(null, saveAsNote = true)), reduce(Idle, AiButtonSingle, remapped))
         assertEquals(
             t(Listening, CaptureSnapshot(SessionStateMachine.DESCRIBE_PROMPT)),
             reduce(Listening, AiButtonSingle, remapped),
@@ -129,10 +127,9 @@ class SessionStateMachineTest {
     }
 
     @Test
-    fun `SAVE_SNAPSHOT_NOTE and TRIGGER_HA_WEBHOOK keep state`() {
+    fun `SAVE_SNAPSHOT_NOTE keeps state`() {
         for (s in SessionState.entries) {
             assertEquals(t(s, CaptureSnapshot(null, saveAsNote = true)), act(s, SAVE_SNAPSHOT_NOTE))
-            assertEquals(t(s, TriggerHaWebhook, PlayCue(Cues.WEBHOOK)), act(s, TRIGGER_HA_WEBHOOK))
         }
     }
 

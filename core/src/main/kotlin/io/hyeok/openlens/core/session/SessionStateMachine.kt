@@ -12,7 +12,6 @@ import io.hyeok.openlens.core.session.RemapAction.STOP_OR_INTERRUPT
 import io.hyeok.openlens.core.session.RemapAction.STOP_SESSION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_LIVE_VISION
 import io.hyeok.openlens.core.session.RemapAction.TOGGLE_TRANSLATE
-import io.hyeok.openlens.core.session.RemapAction.TRIGGER_HA_WEBHOOK
 import io.hyeok.openlens.core.session.SessionEffect.CaptureSnapshot
 import io.hyeok.openlens.core.session.SessionEffect.InterruptPlayback
 import io.hyeok.openlens.core.session.SessionEffect.PlayCue
@@ -61,7 +60,6 @@ enum class RemapAction {
     TOGGLE_TRANSLATE,
     TOGGLE_LIVE_VISION,
     SAVE_SNAPSHOT_NOTE,
-    TRIGGER_HA_WEBHOOK,
 }
 
 data class ButtonRemapConfig(
@@ -85,7 +83,6 @@ sealed interface SessionEffect {
     data class CaptureSnapshot(val autoPrompt: String?, val saveAsNote: Boolean = false) : SessionEffect
     data object StartLiveVision : SessionEffect
     data object StopLiveVision : SessionEffect
-    data object TriggerHaWebhook : SessionEffect
 }
 
 data class Transition(val newState: SessionState, val effects: List<SessionEffect> = emptyList())
@@ -167,7 +164,6 @@ object SessionStateMachine {
             Translating -> Transition(LiveVision, listOf(StopRealtime, StartRealtime(false), StartLiveVision))
         }
         SAVE_SNAPSHOT_NOTE -> Transition(s, listOf(CaptureSnapshot(null, saveAsNote = true)))
-        TRIGGER_HA_WEBHOOK -> Transition(s, listOf(SessionEffect.TriggerHaWebhook, PlayCue(Cues.WEBHOOK)))
     }
 
     private fun Transition.plus(effect: SessionEffect) = copy(effects = effects + effect)

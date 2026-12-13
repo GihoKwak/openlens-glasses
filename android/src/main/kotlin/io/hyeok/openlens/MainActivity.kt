@@ -3,6 +3,7 @@ package io.hyeok.openlens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -15,18 +16,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,13 +31,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import io.hyeok.openlens.android.network.RtspFrameGrabber
-import io.hyeok.openlens.core.realtime.LiveSelfTest
-import io.hyeok.openlens.core.realtime.RealtimeConfig
-import kotlinx.coroutines.launch
 import io.hyeok.openlens.android.ble.ScannedGlass
 import io.hyeok.openlens.android.data.SecurePreferences
 import io.hyeok.openlens.android.data.SnapshotStore
@@ -52,16 +43,24 @@ import io.hyeok.openlens.android.service.GlassSessionService
 import io.hyeok.openlens.android.service.SessionStateHolder
 import io.hyeok.openlens.android.service.SystemPromptBuilder
 import io.hyeok.openlens.android.ui.components.FloatingTabItem
+import io.hyeok.openlens.android.ui.components.GitHubStarSheet
 import io.hyeok.openlens.android.ui.components.GlassStatusPill
 import io.hyeok.openlens.android.ui.components.IosFloatingTabBar
+import io.hyeok.openlens.android.ui.components.OPENLENS_GITHUB_URL
+import io.hyeok.openlens.android.ui.icons.OpenLensIcons
 import io.hyeok.openlens.android.ui.screens.ControlsScreen
 import io.hyeok.openlens.android.ui.screens.ControlsUiState
 import io.hyeok.openlens.android.ui.screens.GalleryScreen
 import io.hyeok.openlens.android.ui.screens.LiveScreen
 import io.hyeok.openlens.android.ui.screens.LiveUiState
+import io.hyeok.openlens.android.ui.screens.OnboardingScreen
+import io.hyeok.openlens.android.ui.screens.OnboardingUiState
 import io.hyeok.openlens.android.ui.screens.TimelineScreen
 import io.hyeok.openlens.android.ui.theme.LocalOpenLensColors
 import io.hyeok.openlens.android.ui.theme.OpenLensTheme
+import io.hyeok.openlens.core.realtime.LiveSelfTest
+import io.hyeok.openlens.core.realtime.RealtimeConfig
+import kotlinx.coroutines.launch
 
 private const val EXTRA_DEBUG_TOOL_PROBE = "debug_tool_probe"
 private const val EXTRA_DEBUG_ACTION = "debug_action"
@@ -78,6 +77,8 @@ class MainActivity : ComponentActivity() {
     private val prefsVersion = mutableStateOf(0)
     private val apiTestRunning = mutableStateOf(false)
     private val apiTestReport = mutableStateOf<String?>(null)
+    private val showOnboarding = mutableStateOf(false)
+    private val showStarSheet = mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -93,12 +94,11 @@ class MainActivity : ComponentActivity() {
             val observing = if (saved.isNotBlank()) associator.startObserving(saved) else false
             Toast.makeText(
                 this,
-                if (observing) "자동 기동 등록 완료 — 안경이 켜지면 자동 연결됩니다"
-                else "기기는 등록됐지만 자동 기동 감시를 켜지 못했습니다",
+                getString(if (observing) R.string.toast_companion_ok else R.string.toast_companion_partial),
                 Toast.LENGTH_SHORT,
             ).show()
         } else {
-            Toast.makeText(this, "컴패니언 기기 등록이 취소됐습니다", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.toast_companion_cancel), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -108,7 +108,17 @@ class MainActivity : ComponentActivity() {
         prefs = OpenLensApplication.instance.prefs
         associator = CompanionAssociator(this)
 
-        requestNeededPermissions()
+        // Existing users who already configured both glasses and API key skip onboarding smoothly.
+        if (!prefs.onboardingCompleted && prefs.savedDeviceMac.isNotBlank() && prefs.apiKey.isNotBlank()) {
+            prefs.onboardingCompleted = true
+        }
+        val shouldStartOnboarding = !prefs.onboardingCompleted
+        showOnboarding.value = shouldStartOnboarding
+        showStarSheet.value = !prefs.starPromptDismissed
+
+        if (!shouldStartOnboarding) {
+            requestNeededPermissions()
+        }
         refreshTimelineAndSnapshots()
         handleLaunchIntent(intent)
 
@@ -134,9 +144,6 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_DEBUG_TOOL_PROBE)
             runToolCallProbe()
         }
-        // Debug builds only: drive the same service actions as the on-screen buttons (works while the
-        // device is locked), e.g. `--es debug_action toggle_vision`, or send one documented BLE frame
-        // with `--es debug_ble "41 0201070 1"`.
         if (BuildConfig.DEBUG) {
             val debugAction = when (intent?.getStringExtra(EXTRA_DEBUG_ACTION)) {
                 "toggle_session" -> GlassSessionService.ACTION_TOGGLE_SESSION
@@ -159,9 +166,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (BuildConfig.DEBUG) {
-            // `--es debug_say look|again|<text_with_underscores>` types a question into the running
-            // Live session; `--es debug_snapshot_delivery fn_parts|client_content|realtime_delay|realtime`
-            // and `--es debug_ble_boost on|off` flip experimental settings.
             intent?.getStringExtra(EXTRA_DEBUG_SNAPSHOT_DELIVERY)?.let { mode ->
                 intent.removeExtra(EXTRA_DEBUG_SNAPSHOT_DELIVERY)
                 if (mode in setOf("fn_parts", "client_content", "realtime_delay", "realtime")) prefs.snapshotDelivery = mode
@@ -187,8 +191,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        // Debug builds only: `--es debug_vision_mic glasses|phone` flips the continuous-vision
-        // microphone setting without touching the UI.
         val visionMic = if (BuildConfig.DEBUG) intent?.getStringExtra(EXTRA_DEBUG_VISION_MIC) else null
         if (visionMic != null) {
             intent?.removeExtra(EXTRA_DEBUG_VISION_MIC)
@@ -198,11 +200,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Debug builds only: `am start -n <pkg>/.MainActivity --ez debug_tool_probe true` checks whether
-     * the Live model emits function calls for visual requests under the app's real setup and a few
-     * one-change variants. Results go to logcat (`LiveToolProbe`, raw messages under `LiveWire`).
-     */
     private fun runToolCallProbe() {
         val apiKey = prefs.apiKey.trim()
         if (apiKey.isEmpty()) {
@@ -219,7 +216,6 @@ class MainActivity : ComponentActivity() {
                     SystemPromptBuilder.WEB_SEARCH_TOOL_INSTRUCTION,
                 voiceName = prefs.voiceName,
                 enableTools = true,
-                // Mirrors the free-tier session the app ends up in after the native search refusal.
                 enableGoogleSearch = false,
                 enableWebSearchTool = prefs.liveGoogleSearch,
                 proactiveVideo = prefs.liveProactiveVideo,
@@ -246,29 +242,33 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshTimelineAndSnapshots()
         refreshBondedAndUi()
-        // A service that was started from the background (glasses appearing) runs without the
-        // microphone type; a start command sent while the app is visible lets it pick that up.
-        if (SessionStateHolder.state.value.connected) {
+        val cur = SessionStateHolder.state.value
+        if (cur.connected) {
             sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
+            if (cur.needsUnlockGuide) {
+                sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)
+            }
         }
     }
 
-    private fun requestNeededPermissions() {
-        val needed = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            }
-            add(Manifest.permission.RECORD_AUDIO)
-        }.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    private fun missingPermissions(): List<String> = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_SCAN)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+            add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        add(Manifest.permission.RECORD_AUDIO)
+    }.filter {
+        ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestNeededPermissions() {
+        val needed = missingPermissions()
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
         }
@@ -314,8 +314,8 @@ class MainActivity : ComponentActivity() {
                 )
             }
             val text = report.fold(
-                onSuccess = { r -> (if (r.ok) "모두 통과\n\n" else "문제 발견\n\n") + r.format() },
-                onFailure = { e -> "테스트 실행 오류: ${e.message ?: e.javaClass.simpleName}" },
+                onSuccess = { r -> getString(if (r.ok) R.string.selftest_pass else R.string.selftest_fail) + r.format() },
+                onFailure = { e -> "${e.message ?: e.javaClass.simpleName}" },
             )
             Log.i("LiveSelfTest", text.replace("\n", " | "))
             apiTestReport.value = text
@@ -339,351 +339,406 @@ class MainActivity : ComponentActivity() {
         var selectedTab by remember { mutableStateOf("live") }
         var searchQuery by remember { mutableStateOf("") }
 
-        val tabs = remember {
+        val bonded = remember(version) { GlassSessionService.bondedDevices(this) }
+        val hasPermissions = remember(version) { missingPermissions().isEmpty() }
+
+        if (showOnboarding.value) {
+            OnboardingScreen(
+                ui = OnboardingUiState(
+                    hasPermissions = hasPermissions,
+                    connected = session.connected,
+                    connecting = session.connecting,
+                    savedMac = prefs.savedDeviceMac,
+                    savedName = prefs.savedDeviceName,
+                    bondedDevices = bonded,
+                    scannedDevices = session.scannedDevices,
+                    isScanning = session.isScanning,
+                    hasApiKey = prefs.apiKey.isNotBlank(),
+                    hasAutoTicketProvider = GlassSessionService.hasAutoTicketProvider(),
+                ),
+                onRequestPermissions = { requestNeededPermissions() },
+                onSelectDevice = { dev: ScannedGlass ->
+                    prefs.savedDeviceMac = dev.mac
+                    prefs.savedDeviceName = dev.name
+                    prefsVersion.value++
+                    GlassSessionService.startForDevice(this@MainActivity, dev.mac)
+                },
+                onToggleScan = { sendServiceAction(GlassSessionService.ACTION_TOGGLE_SCAN) },
+                onSaveApiKey = { key ->
+                    prefs.apiKey = key
+                    prefsVersion.value++
+                    Toast.makeText(this@MainActivity, getString(R.string.toast_key_saved), Toast.LENGTH_SHORT).show()
+                },
+                onFinish = {
+                    prefs.onboardingCompleted = true
+                    showOnboarding.value = false
+                    requestNeededPermissions()
+                },
+                onSkip = {
+                    prefs.onboardingCompleted = true
+                    showOnboarding.value = false
+                },
+            )
+            return
+        }
+
+        val tabLive = stringResource(R.string.tab_live)
+        val tabTimeline = stringResource(R.string.tab_timeline)
+        val tabGallery = stringResource(R.string.tab_gallery)
+        val tabSettings = stringResource(R.string.tab_settings)
+        val tabs = remember(tabLive, tabTimeline, tabGallery, tabSettings) {
             listOf(
-                FloatingTabItem("live", "라이브", Icons.Filled.PlayArrow),
-                FloatingTabItem("timeline", "기록", Icons.Filled.List),
-                FloatingTabItem("gallery", "미디어", Icons.Filled.Star),
-                FloatingTabItem("controls", "제어", Icons.Filled.Build),
+                FloatingTabItem("live", tabLive, OpenLensIcons.Mic),
+                FloatingTabItem("timeline", tabTimeline, OpenLensIcons.Chat),
+                FloatingTabItem("gallery", tabGallery, OpenLensIcons.Photo),
+                FloatingTabItem("controls", tabSettings, OpenLensIcons.Sliders),
             )
         }
 
-        val bonded = remember(version) { GlassSessionService.bondedDevices(this) }
         val filteredSessions = remember(session.timelineSessions, searchQuery) {
             if (searchQuery.isBlank()) session.timelineSessions
             else OpenLensApplication.instance.timelineDb.listSessions(searchQuery)
         }
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(c.groupedBackground)
-                .statusBarsPadding()
+                .statusBarsPadding(),
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Top iOS-style header with centered/right status capsule
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
-                ) {
-                    Text(
-                        text = when (selectedTab) {
-                            "live" -> "OpenLens"
-                            "timeline" -> "기록"
-                            "gallery" -> "미디어"
-                            else -> "제어"
+            // Clean top header with status pill
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+            ) {
+                Text(
+                    text = when (selectedTab) {
+                        "live" -> "OpenLens"
+                        "timeline" -> stringResource(R.string.title_timeline)
+                        "gallery" -> stringResource(R.string.title_gallery)
+                        else -> stringResource(R.string.title_settings)
+                    },
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = c.labelPrimary,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
+                Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                    GlassStatusPill(
+                        connected = session.connected,
+                        connecting = session.connecting,
+                        needsUnlock = session.needsUnlockGuide,
+                        deviceName = session.deviceName.ifBlank { prefs.savedDeviceName },
+                        batteryPercent = session.batteryPercent,
+                        onClick = {
+                            if (!session.connected && prefs.savedDeviceMac.isNotBlank()) {
+                                GlassSessionService.startForDevice(this@MainActivity, prefs.savedDeviceMac)
+                            } else {
+                                selectedTab = "controls"
+                            }
                         },
-                        style = MaterialTheme.typography.headlineLarge,
-                        color = c.labelPrimary,
-                        modifier = Modifier.align(Alignment.CenterStart)
                     )
-                    Box(modifier = Modifier.align(Alignment.CenterEnd)) {
-                        GlassStatusPill(
-                            connected = session.connected,
-                            deviceName = session.deviceName.ifBlank { prefs.savedDeviceName },
-                            batteryPercent = session.batteryPercent,
-                            channelTag = when {
-                                session.isLiveVisionOn -> "RTSP"
-                                session.isActive -> "OPUS"
-                                else -> "BLE"
-                            },
-                            onClick = {
-                                if (!session.connected && prefs.savedDeviceMac.isNotBlank()) {
-                                    GlassSessionService.startForDevice(this@MainActivity, prefs.savedDeviceMac)
-                                } else {
-                                    selectedTab = "controls"
-                                }
-                            }
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Box(modifier = Modifier.weight(1f)) {
-                    when (selectedTab) {
-                        "live" -> LiveScreen(
-                            ui = LiveUiState(
-                                connected = session.connected,
-                                deviceName = session.deviceName,
-                                batteryPercent = session.batteryPercent,
-                                isActive = session.isActive,
-                                isTranslateMode = session.isTranslateMode,
-                                isLiveVisionOn = session.isLiveVisionOn,
-                                isQuietMode = prefs.quietMode,
-                                statusLine = session.statusLine,
-                                sessionTurns = session.currentSessionTurns,
-                                lastUserTranscript = session.lastUserTranscript,
-                                lastAssistantTranscript = session.lastAssistantTranscript,
-                                lastSnapshotInfo = session.lastSnapshotInfo,
-                                hasApiKey = prefs.apiKey.isNotBlank(),
-                            ),
-                            onSelectMode = { translate ->
-                                sendServiceAction(GlassSessionService.ACTION_SET_TRANSLATE) {
-                                    putExtra(GlassSessionService.EXTRA_BOOL, translate)
-                                }
-                            },
-                            onToggleSession = {
-                                if (!session.connected) {
-                                    val mac = prefs.savedDeviceMac
-                                    if (mac.isNotBlank()) {
-                                        GlassSessionService.startForDevice(this@MainActivity, mac)
-                                    } else {
-                                        selectedTab = "controls"
-                                    }
-                                } else {
-                                    sendServiceAction(GlassSessionService.ACTION_TOGGLE_SESSION)
-                                }
-                            },
-                            onCaptureSnapshot = {
-                                sendServiceAction(GlassSessionService.ACTION_CAPTURE_SNAPSHOT)
-                            },
-                            onToggleLiveVision = {
-                                sendServiceAction(GlassSessionService.ACTION_TOGGLE_VISION)
-                            },
-                            onOpenSettings = { selectedTab = "controls" }
-                        )
-
-                        "timeline" -> TimelineScreen(
-                            sessions = filteredSessions,
-                            loadSessionEntries = { sid ->
-                                OpenLensApplication.instance.timelineDb.listBySession(sid)
-                            },
-                            searchQuery = searchQuery,
-                            onSearchChange = { searchQuery = it },
-                            onContinueSession = { sid ->
-                                sendServiceAction(GlassSessionService.ACTION_CONTINUE_SESSION) {
-                                    putExtra(GlassSessionService.EXTRA_SESSION_ID, sid)
-                                }
-                                selectedTab = "live"
-                            },
-                            onDeleteSession = { sid ->
-                                OpenLensApplication.instance.timelineDb.deleteSession(sid)
-                                refreshTimelineAndSnapshots()
-                            }
-                        )
-
-                        "gallery" -> GalleryScreen(
-                            snapshotFiles = session.snapshotFiles,
-                            galleryMedia = session.galleryMedia,
-                            glassesMediaCountLabel = session.glassesMediaCountLabel,
-                            mediaSyncProgress = session.mediaSyncProgress,
-                            onAskAboutSnapshot = { file ->
-                                sendServiceAction(GlassSessionService.ACTION_ASK_SNAPSHOT_FILE) {
-                                    putExtra(GlassSessionService.EXTRA_PATH, file.absolutePath)
-                                }
-                                selectedTab = "live"
-                            },
-                            onRefreshMediaCount = {
-                                sendServiceAction(GlassSessionService.ACTION_REFRESH_MEDIA)
-                            },
-                            onSyncMedia = {
-                                sendServiceAction(GlassSessionService.ACTION_SYNC_MEDIA)
-                            },
-                            onDeleteMedia = { galleryIds, snapshotPaths ->
-                                sendServiceAction(GlassSessionService.ACTION_DELETE_MEDIA) {
-                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_IDS, ArrayList(galleryIds))
-                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
-                                }
-                            },
-                            onSaveSnapshotsToGallery = { snapshotPaths ->
-                                sendServiceAction(GlassSessionService.ACTION_SAVE_SNAPSHOT_TO_GALLERY) {
-                                    putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
-                                }
-                                Toast.makeText(this@MainActivity, "갤러리(OpenLens)에 저장했습니다", Toast.LENGTH_SHORT).show()
-                            }
-                        )
-
-                        else -> ControlsScreen(
-                            ui = ControlsUiState(
-                                connected = session.connected,
-                                savedMac = prefs.savedDeviceMac,
-                                savedName = prefs.savedDeviceName,
-                                bondedDevices = bonded,
-                                scannedDevices = session.scannedDevices,
-                                isScanning = session.isScanning,
-                                wakeWordEnabled = prefs.wakeWordEnabled,
-                                quietMode = prefs.quietMode,
-                                autoWakeOnConnect = prefs.autoWakeOnConnect,
-                                hasApiKey = prefs.apiKey.isNotBlank(),
-                                hasManualTicket = prefs.manualTicketJson.isNotBlank(),
-                                hasAutoTicketProvider = GlassSessionService.hasAutoTicketProvider(),
-                                liveModelId = prefs.liveModelId,
-                                translateModelId = prefs.translateModelId,
-                                voiceName = prefs.voiceName,
-                                translateLang = prefs.translateTargetLang,
-                                haWebhookUrl = prefs.haWebhookUrl,
-                                remapSingleIdle = prefs.remapAiSingleIdle,
-                                remapSingleActive = prefs.remapAiSingleActive,
-                                remapDouble = prefs.remapAiDouble,
-                                remapWakeWord = prefs.remapWakeWord,
-                                authStatusText = session.authStatusText,
-                                liveGoogleSearch = prefs.liveGoogleSearch,
-                                liveProactiveVideo = prefs.liveProactiveVideo,
-                                echoSuppressionEnabled = prefs.echoSuppressionEnabled,
-                                liveVisionGlassesMic = prefs.liveVisionGlassesMic,
-                                answerDetail = prefs.answerDetail,
-                                speechPace = prefs.speechPace,
-                                snapshotRetentionDays = prefs.snapshotRetentionDays,
-                                apiTestRunning = apiTestRunning.value,
-                                apiTestReport = apiTestReport.value,
-                            ),
-                            onRunApiTest = { runGeminiSelfTest() },
-                            onDismissApiTest = { apiTestReport.value = null; prefsVersion.value++ },
-                            onToggleGoogleSearch = { enabled ->
-                                prefs.liveGoogleSearch = enabled
-                                prefsVersion.value++
-                            },
-                            onToggleProactiveVideo = { enabled ->
-                                prefs.liveProactiveVideo = enabled
-                                prefsVersion.value++
-                            },
-                            onToggleEchoSuppression = { enabled ->
-                                prefs.echoSuppressionEnabled = enabled
-                                prefsVersion.value++
-                            },
-                            onToggleLiveVisionGlassesMic = { enabled ->
-                                prefs.liveVisionGlassesMic = enabled
-                                prefsVersion.value++
-                            },
-                            onCycleAnswerDetail = {
-                                prefs.answerDetail = when (prefs.answerDetail) {
-                                    "brief" -> "normal"
-                                    "normal" -> "detailed"
-                                    else -> "brief"
-                                }
-                                prefsVersion.value++
-                            },
-                            onCycleSpeechPace = {
-                                prefs.speechPace = when (prefs.speechPace) {
-                                    "normal" -> "fast"
-                                    "fast" -> "very_fast"
-                                    else -> "normal"
-                                }
-                                prefsVersion.value++
-                            },
-                            onCycleSnapshotRetention = {
-                                val steps = listOf(1, 7, 30, 0)
-                                // Nothing is deleted here: the sweep runs when a conversation ends, so
-                                // cycling through "1 day" on the way to another value is harmless.
-                                prefs.snapshotRetentionDays = steps[(steps.indexOf(prefs.snapshotRetentionDays) + 1) % steps.size]
-                                prefsVersion.value++
-                            },
-                            onSelectDevice = { dev: ScannedGlass ->
-                                prefs.savedDeviceMac = dev.mac
-                                prefs.savedDeviceName = dev.name
-                                prefsVersion.value++
-                                GlassSessionService.startForDevice(this@MainActivity, dev.mac)
-                            },
-                            onToggleScan = {
-                                sendServiceAction(GlassSessionService.ACTION_TOGGLE_SCAN)
-                            },
-                            onDisconnect = {
-                                sendServiceAction(GlassSessionService.ACTION_DISCONNECT)
-                            },
-                            onRegisterCompanion = {
-                                if (prefs.savedDeviceMac.isBlank()) {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "먼저 아래 목록에서 안경을 선택하세요",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                } else if (associator.isAssociated(prefs.savedDeviceMac)) {
-                                    // Re-requesting creates duplicate associations; just (re)start observing.
-                                    val ok = associator.startObserving(prefs.savedDeviceMac)
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        if (ok) "이미 등록됨 · 자동 감지 켜짐" else "이미 등록됨 · 감지 시작 실패",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                } else {
-                                    associator.requestAssociation(
-                                        activity = this@MainActivity,
-                                        savedMac = prefs.savedDeviceMac,
-                                        savedName = prefs.savedDeviceName,
-                                        onIntentSenderReady = { sender ->
-                                            companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                                        },
-                                        onAssociated = { mac ->
-                                            prefs.savedDeviceMac = mac
-                                            prefsVersion.value++
-                                            Toast.makeText(this@MainActivity, "자동 기동 등록 완료: $mac", Toast.LENGTH_SHORT).show()
-                                        },
-                                        onError = { msg ->
-                                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                                        }
-                                    )
-                                }
-                            },
-                            onAuthenticateNow = {
-                                sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)
-                            },
-                            onToggleWakeWord = { enabled ->
-                                prefs.wakeWordEnabled = enabled
-                                prefsVersion.value++
-                                sendServiceAction(GlassSessionService.ACTION_SET_WAKEWORD) {
-                                    putExtra(GlassSessionService.EXTRA_BOOL, enabled)
-                                }
-                            },
-                            onToggleQuietMode = { quiet ->
-                                prefs.quietMode = quiet
-                                prefsVersion.value++
-                                SessionStateHolder.update { it.copy(isQuietMode = quiet) }
-                                sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
-                            },
-                            onToggleAutoWake = { enabled ->
-                                prefs.autoWakeOnConnect = enabled
-                                prefsVersion.value++
-                                if (enabled && prefs.savedDeviceMac.isNotBlank()) {
-                                    associator.startObserving(prefs.savedDeviceMac)
-                                }
-                            },
-                            onSaveApiKey = { key ->
-                                prefs.apiKey = key
-                                prefsVersion.value++
-                                Toast.makeText(this@MainActivity, "API 키 저장 완료", Toast.LENGTH_SHORT).show()
-                            },
-                            onSaveTicket = { json ->
-                                prefs.manualTicketJson = json
-                                prefsVersion.value++
-                                Toast.makeText(this@MainActivity, "티켓 저장 완료", Toast.LENGTH_SHORT).show()
-                            },
-                            onSaveModels = { live, trans, voice, lang ->
-                                if (live.isNotBlank()) prefs.liveModelId = live
-                                if (trans.isNotBlank()) prefs.translateModelId = trans
-                                if (voice.isNotBlank()) prefs.voiceName = voice
-                                if (lang.isNotBlank()) prefs.translateTargetLang = lang
-                                prefsVersion.value++
-                            },
-                            onSaveHaWebhook = { url, token ->
-                                prefs.haWebhookUrl = url
-                                if (token.isNotBlank()) prefs.haWebhookToken = token
-                                prefsVersion.value++
-                            },
-                            onChangeRemap = { slot, actionKey ->
-                                when (slot) {
-                                    "single_idle" -> prefs.remapAiSingleIdle = actionKey
-                                    "single_active" -> prefs.remapAiSingleActive = actionKey
-                                    "double" -> prefs.remapAiDouble = actionKey
-                                    "wake" -> prefs.remapWakeWord = actionKey
-                                }
-                                prefsVersion.value++
-                                sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
-                            }
-                        )
-                    }
                 }
             }
 
-            // Floating Apple-style bottom navigation bar
+            Box(modifier = Modifier.weight(1f)) {
+                when (selectedTab) {
+                    "live" -> LiveScreen(
+                        ui = LiveUiState(
+                            connected = session.connected,
+                            connecting = session.connecting,
+                            hasSavedDevice = prefs.savedDeviceMac.isNotBlank(),
+                            deviceName = session.deviceName,
+                            batteryPercent = session.batteryPercent,
+                            isActive = session.isActive,
+                            isTranslateMode = session.isTranslateMode,
+                            isLiveVisionOn = session.isLiveVisionOn,
+                            isQuietMode = prefs.quietMode,
+                            needsUnlockGuide = session.needsUnlockGuide,
+                            statusLine = session.statusLine,
+                            sessionTurns = session.currentSessionTurns,
+                            lastUserTranscript = session.lastUserTranscript,
+                            lastAssistantTranscript = session.lastAssistantTranscript,
+                            lastSnapshotInfo = session.lastSnapshotInfo,
+                            hasApiKey = prefs.apiKey.isNotBlank(),
+                        ),
+                        onSelectMode = { translate ->
+                            sendServiceAction(GlassSessionService.ACTION_SET_TRANSLATE) {
+                                putExtra(GlassSessionService.EXTRA_BOOL, translate)
+                            }
+                        },
+                        onToggleSession = {
+                            if (!session.connected) {
+                                val mac = prefs.savedDeviceMac
+                                if (mac.isNotBlank()) {
+                                    GlassSessionService.startForDevice(this@MainActivity, mac)
+                                } else {
+                                    showOnboarding.value = true
+                                }
+                            } else {
+                                sendServiceAction(GlassSessionService.ACTION_TOGGLE_SESSION)
+                            }
+                        },
+                        onCaptureSnapshot = {
+                            sendServiceAction(GlassSessionService.ACTION_CAPTURE_SNAPSHOT)
+                        },
+                        onToggleLiveVision = {
+                            sendServiceAction(GlassSessionService.ACTION_TOGGLE_VISION)
+                        },
+                        onOpenSetupGuide = { showOnboarding.value = true },
+                        onRecheckUnlock = {
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_rechecking_unlock), Toast.LENGTH_SHORT).show()
+                            sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)
+                        },
+                    )
+
+                    "timeline" -> TimelineScreen(
+                        sessions = filteredSessions,
+                        loadSessionEntries = { sid ->
+                            OpenLensApplication.instance.timelineDb.listBySession(sid)
+                        },
+                        searchQuery = searchQuery,
+                        onSearchChange = { searchQuery = it },
+                        onContinueSession = { sid ->
+                            sendServiceAction(GlassSessionService.ACTION_CONTINUE_SESSION) {
+                                putExtra(GlassSessionService.EXTRA_SESSION_ID, sid)
+                            }
+                            selectedTab = "live"
+                        },
+                        onDeleteSession = { sid ->
+                            OpenLensApplication.instance.timelineDb.deleteSession(sid)
+                            refreshTimelineAndSnapshots()
+                        },
+                    )
+
+                    "gallery" -> GalleryScreen(
+                        snapshotFiles = session.snapshotFiles,
+                        galleryMedia = session.galleryMedia,
+                        glassesMediaCountLabel = session.glassesMediaCountLabel,
+                        mediaSyncProgress = session.mediaSyncProgress,
+                        onAskAboutSnapshot = { file ->
+                            sendServiceAction(GlassSessionService.ACTION_ASK_SNAPSHOT_FILE) {
+                                putExtra(GlassSessionService.EXTRA_PATH, file.absolutePath)
+                            }
+                            selectedTab = "live"
+                        },
+                        onRefreshMediaCount = {
+                            sendServiceAction(GlassSessionService.ACTION_REFRESH_MEDIA)
+                        },
+                        onSyncMedia = {
+                            sendServiceAction(GlassSessionService.ACTION_SYNC_MEDIA)
+                        },
+                        onDeleteMedia = { galleryIds, snapshotPaths ->
+                            sendServiceAction(GlassSessionService.ACTION_DELETE_MEDIA) {
+                                putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_IDS, ArrayList(galleryIds))
+                                putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
+                            }
+                        },
+                        onSaveSnapshotsToGallery = { snapshotPaths ->
+                            sendServiceAction(GlassSessionService.ACTION_SAVE_SNAPSHOT_TO_GALLERY) {
+                                putStringArrayListExtra(GlassSessionService.EXTRA_DELETE_PATHS, ArrayList(snapshotPaths))
+                            }
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_saved_gallery), Toast.LENGTH_SHORT).show()
+                        },
+                    )
+
+                    else -> ControlsScreen(
+                        ui = ControlsUiState(
+                            connected = session.connected,
+                            savedMac = prefs.savedDeviceMac,
+                            savedName = prefs.savedDeviceName,
+                            bondedDevices = bonded,
+                            scannedDevices = session.scannedDevices,
+                            isScanning = session.isScanning,
+                            wakeWordEnabled = prefs.wakeWordEnabled,
+                            quietMode = prefs.quietMode,
+                            autoWakeOnConnect = prefs.autoWakeOnConnect,
+                            hasApiKey = prefs.apiKey.isNotBlank(),
+                            hasManualTicket = prefs.manualTicketJson.isNotBlank(),
+                            hasAutoTicketProvider = GlassSessionService.hasAutoTicketProvider(),
+                            liveModelId = prefs.liveModelId,
+                            translateModelId = prefs.translateModelId,
+                            voiceName = prefs.voiceName,
+                            translateLang = prefs.translateTargetLang,
+                            remapSingleIdle = prefs.remapAiSingleIdle,
+                            remapSingleActive = prefs.remapAiSingleActive,
+                            remapDouble = prefs.remapAiDouble,
+                            remapWakeWord = prefs.remapWakeWord,
+                            authStatusText = session.authStatusText,
+                            liveGoogleSearch = prefs.liveGoogleSearch,
+                            liveProactiveVideo = prefs.liveProactiveVideo,
+                            echoSuppressionEnabled = prefs.echoSuppressionEnabled,
+                            liveVisionGlassesMic = prefs.liveVisionGlassesMic,
+                            answerDetail = prefs.answerDetail,
+                            speechPace = prefs.speechPace,
+                            snapshotRetentionDays = prefs.snapshotRetentionDays,
+                            apiTestRunning = apiTestRunning.value,
+                            apiTestReport = apiTestReport.value,
+                        ),
+                        onOpenSetupGuide = { showOnboarding.value = true },
+                        onRunApiTest = { runGeminiSelfTest() },
+                        onDismissApiTest = { apiTestReport.value = null; prefsVersion.value++ },
+                        onToggleGoogleSearch = { enabled ->
+                            prefs.liveGoogleSearch = enabled
+                            prefsVersion.value++
+                        },
+                        onToggleProactiveVideo = { enabled ->
+                            prefs.liveProactiveVideo = enabled
+                            prefsVersion.value++
+                        },
+                        onToggleEchoSuppression = { enabled ->
+                            prefs.echoSuppressionEnabled = enabled
+                            prefsVersion.value++
+                        },
+                        onToggleLiveVisionGlassesMic = { enabled ->
+                            prefs.liveVisionGlassesMic = enabled
+                            prefsVersion.value++
+                        },
+                        onCycleAnswerDetail = {
+                            prefs.answerDetail = when (prefs.answerDetail) {
+                                "brief" -> "normal"
+                                "normal" -> "detailed"
+                                else -> "brief"
+                            }
+                            prefsVersion.value++
+                        },
+                        onCycleSpeechPace = {
+                            prefs.speechPace = when (prefs.speechPace) {
+                                "normal" -> "fast"
+                                "fast" -> "very_fast"
+                                else -> "normal"
+                            }
+                            prefsVersion.value++
+                        },
+                        onCycleSnapshotRetention = {
+                            val steps = listOf(1, 7, 30, 0)
+                            prefs.snapshotRetentionDays = steps[(steps.indexOf(prefs.snapshotRetentionDays) + 1) % steps.size]
+                            prefsVersion.value++
+                        },
+                        onSelectDevice = { dev: ScannedGlass ->
+                            prefs.savedDeviceMac = dev.mac
+                            prefs.savedDeviceName = dev.name
+                            prefsVersion.value++
+                            GlassSessionService.startForDevice(this@MainActivity, dev.mac)
+                        },
+                        onToggleScan = {
+                            sendServiceAction(GlassSessionService.ACTION_TOGGLE_SCAN)
+                        },
+                        onDisconnect = {
+                            sendServiceAction(GlassSessionService.ACTION_DISCONNECT)
+                        },
+                        onRegisterCompanion = {
+                            if (prefs.savedDeviceMac.isBlank()) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    getString(R.string.toast_pick_glasses_first),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else if (associator.isAssociated(prefs.savedDeviceMac)) {
+                                val ok = associator.startObserving(prefs.savedDeviceMac)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    getString(if (ok) R.string.toast_companion_already_on else R.string.toast_companion_already_fail),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                associator.requestAssociation(
+                                    activity = this@MainActivity,
+                                    savedMac = prefs.savedDeviceMac,
+                                    savedName = prefs.savedDeviceName,
+                                    onIntentSenderReady = { sender ->
+                                        companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                                    },
+                                    onAssociated = { mac ->
+                                        prefs.savedDeviceMac = mac
+                                        prefsVersion.value++
+                                        Toast.makeText(this@MainActivity, getString(R.string.toast_companion_ok), Toast.LENGTH_SHORT).show()
+                                    },
+                                    onError = { msg ->
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                        },
+                        onAuthenticateNow = {
+                            sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)
+                        },
+                        onToggleWakeWord = { enabled ->
+                            prefs.wakeWordEnabled = enabled
+                            prefsVersion.value++
+                            sendServiceAction(GlassSessionService.ACTION_SET_WAKEWORD) {
+                                putExtra(GlassSessionService.EXTRA_BOOL, enabled)
+                            }
+                        },
+                        onToggleQuietMode = { quiet ->
+                            prefs.quietMode = quiet
+                            prefsVersion.value++
+                            SessionStateHolder.update { it.copy(isQuietMode = quiet) }
+                            sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
+                        },
+                        onToggleAutoWake = { enabled ->
+                            prefs.autoWakeOnConnect = enabled
+                            prefsVersion.value++
+                            if (enabled && prefs.savedDeviceMac.isNotBlank()) {
+                                associator.startObserving(prefs.savedDeviceMac)
+                            }
+                        },
+                        onSaveApiKey = { key ->
+                            prefs.apiKey = key
+                            prefsVersion.value++
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_key_saved), Toast.LENGTH_SHORT).show()
+                        },
+                        onSaveTicket = { json ->
+                            prefs.manualTicketJson = json
+                            prefsVersion.value++
+                            Toast.makeText(this@MainActivity, getString(R.string.toast_ticket_saved), Toast.LENGTH_SHORT).show()
+                        },
+                        onSaveModels = { live, trans, voice, lang ->
+                            if (live.isNotBlank()) prefs.liveModelId = live
+                            if (trans.isNotBlank()) prefs.translateModelId = trans
+                            if (voice.isNotBlank()) prefs.voiceName = voice
+                            if (lang.isNotBlank()) prefs.translateTargetLang = lang
+                            prefsVersion.value++
+                        },
+                        onChangeRemap = { slot, actionKey ->
+                            when (slot) {
+                                "single_idle" -> prefs.remapAiSingleIdle = actionKey
+                                "single_active" -> prefs.remapAiSingleActive = actionKey
+                                "double" -> prefs.remapAiDouble = actionKey
+                                "wake" -> prefs.remapWakeWord = actionKey
+                            }
+                            prefsVersion.value++
+                            sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
+                        },
+                    )
+                }
+            }
+
+            // Clean native-proportioned bottom navigation bar
             IosFloatingTabBar(
                 items = tabs,
                 selectedId = selectedTab,
                 onSelect = { selectedTab = it },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
+                modifier = Modifier.navigationBarsPadding(),
+            )
+        }
+
+        if (showStarSheet.value) {
+            GitHubStarSheet(
+                onOpenGitHub = {
+                    prefs.starPromptDismissed = true
+                    showStarSheet.value = false
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(OPENLENS_GITHUB_URL)))
+                    }
+                },
+                onLater = {
+                    showStarSheet.value = false
+                },
+                onNeverShowAgain = {
+                    prefs.starPromptDismissed = true
+                    showStarSheet.value = false
+                },
             )
         }
     }

@@ -382,7 +382,25 @@ class GlassSessionService : Service() {
             }
 
             ACTION_AUTHENTICATE -> {
-                scope.launch { runAuthHandshake() }
+                scope.launch {
+                    if (bleClient.connectionState.value != BleConnectionState.READY) {
+                        val mac = activeMac.ifBlank { prefs.savedDeviceMac }.uppercase()
+                        if (mac.isNotBlank()) connectToDevice(mac)
+                    } else {
+                        SessionStateHolder.update {
+                            it.copy(
+                                authStatusText = getString(R.string.svc_checking_unlock),
+                                statusLine = getString(R.string.svc_checking_unlock),
+                            )
+                        }
+                        val alreadyOpen = authMutex.withLock {
+                            probeGateWithoutTicketLocked(updateUiWhenLocked = !canAuthenticate())
+                        }
+                        if (!alreadyOpen && canAuthenticate()) {
+                            runAuthHandshake()
+                        }
+                    }
+                }
             }
 
             ACTION_MIGRATE_USER_BIND -> {
@@ -581,13 +599,15 @@ class GlassSessionService : Service() {
             it.copy(
                 connecting = true,
                 connected = false,
+                gateUnlocked = false,
+                needsUnlockGuide = false,
                 isScanning = false,
                 deviceMac = activeMac,
                 deviceName = activeName,
-                statusLine = "$activeName 연결 중..."
+                statusLine = getString(R.string.svc_connecting_named, activeName)
             )
         }
-        ensureForeground("$activeName 연결 중...")
+        ensureForeground(getString(R.string.svc_connecting_named, activeName))
         bleClient.connect(mac, autoConnect = false)
     }
 
@@ -619,10 +639,10 @@ class GlassSessionService : Service() {
                                 connecting = false,
                                 deviceMac = activeMac,
                                 deviceName = activeName,
-                                statusLine = "안경 연결됨 · AI 버튼 1회로 시작"
+                                statusLine = getString(R.string.svc_preparing)
                             )
                         }
-                        ensureForeground("안경 연결됨 · 대기 중")
+                        ensureForeground(getString(R.string.svc_ready_short))
                         onBleReady()
                     }
                     BleConnectionState.DISCONNECTED -> {
@@ -641,12 +661,14 @@ class GlassSessionService : Service() {
                             it.copy(
                                 connected = false,
                                 connecting = false,
+                                gateUnlocked = false,
+                                needsUnlockGuide = false,
                                 isActive = false,
                                 isLiveVisionOn = false,
                                 statusLine = if (shouldShutDown) {
-                                    "안경 연결 종료 · 대기 전력 0%"
+                                    getString(R.string.svc_disconnected_idle)
                                 } else {
-                                    "안경이 켜지면 자동으로 연결됩니다"
+                                    getString(R.string.svc_idle_wait)
                                 }
                             )
                         }
@@ -681,14 +703,55 @@ class GlassSessionService : Service() {
 
         bleClient.sendFrame(GlassesCommands.wakeWordQuery())
 
-        if (hasAutoTicketProvider() || prefs.manualTicketJson.isNotBlank()) {
-            delay(100)
+        delay(100)
+        // Always probe first: if the glasses are already unlocked (e.g., via the official app in
+        // this power cycle, or non-gated firmware), never touch 0x72 or 0x71 user binding.
+        val alreadyOpen = authMutex.withLock { probeGateWithoutTicketLocked(updateUiWhenLocked = !canAuthenticate()) }
+        if (!alreadyOpen && canAuthenticate()) {
             runAuthHandshake()
-        } else {
+        }
+    }
+
+    /**
+     * Checks whether the glasses' AI/camera gate is already open without sending any ticket or
+     * touching `0x71` user binding. Returns true when unlocked.
+     */
+    private suspend fun probeGateWithoutTicketLocked(updateUiWhenLocked: Boolean = true): Boolean {
+        authAttempted = true
+        val probe = bleClient.exchange(GlassesCommands.cameraConfigQuery(), Cmd.CAMERA)
+        val probeHex = probe?.payload?.joinToString("") { "%02x".format(it) }
+        Log.i(TAG, "Open-gate probe (0x41 [01,02]): $probeHex")
+        val unlocked = probe != null && probe.payload.size > 1
+        gatePassed = unlocked
+        lastAuthFailed = !unlocked
+        if (unlocked) {
+            bleClient.sendFrame(GlassesCommands.wakeWordQuery())
+            val qReply = bleClient.exchange(GlassesCommands.setSnapshotQuality(), Cmd.CAMERA)
+            Log.i(TAG, "Set snapshot quality after open-gate probe: ${qReply?.payload?.joinToString("") { "%02x".format(it) }}")
             SessionStateHolder.update {
-                it.copy(authStatusText = "티켓 미설정 — AI 기능을 쓰려면 티켓이 필요합니다")
+                it.copy(
+                    gateUnlocked = true,
+                    needsUnlockGuide = false,
+                    authStatusText = getString(R.string.svc_ready_short),
+                    statusLine = if (sessionState == SessionState.Idle) getString(R.string.svc_ready) else it.statusLine,
+                )
+            }
+            if (sessionState == SessionState.Idle) {
+                ensureForeground(getString(R.string.svc_ready_short))
+            }
+            synchronized(classicLock) { classicEnableSentAt.clear() }
+            requestClassicAudioCheck("open-gate probe passed", CLASSIC_AUTH_CHECK_MS)
+        } else if (updateUiWhenLocked) {
+            SessionStateHolder.update {
+                it.copy(
+                    gateUnlocked = false,
+                    needsUnlockGuide = true,
+                    authStatusText = getString(R.string.svc_unlock_needed),
+                    statusLine = getString(R.string.svc_unlock_hint),
+                )
             }
         }
+        return unlocked
     }
 
     /**
@@ -718,7 +781,7 @@ class GlassSessionService : Service() {
 
         if (bondState == BluetoothDevice.BOND_NONE) {
             Log.i(TAG, "BLE link unencrypted (bondState=NONE) — requesting createBond(TRANSPORT_LE)")
-            SessionStateHolder.update { it.copy(statusLine = "안경 BLE 보안 페어링 중 (팝업이 뜨면 페어링을 눌러주세요)...") }
+            SessionStateHolder.update { it.copy(statusLine = "안경 보안 연결 중이에요 (팝업이 뜨면 확인을 눌러 주세요)") }
             val started = bleClient.requestLeBond()
             Log.i(TAG, "createBond(TRANSPORT_LE) started=$started")
             if (started) {
@@ -733,7 +796,7 @@ class GlassSessionService : Service() {
         // Either Classic BR/EDR is already bonded (LE LTK missing) or native LE bonding didn't finish:
         // ask firmware to initiate BLE SMP pairing/encryption via `0x69 [02, 02, 00]`.
         Log.i(TAG, "BLE link unencrypted (bondState=$bondState) — sending firmware 0x69 [02,02,00]")
-        SessionStateHolder.update { it.copy(statusLine = "안경 BLE 암호화 요청 중 (0x69)...") }
+        SessionStateHolder.update { it.copy(statusLine = "안경 보안 연결을 확인하고 있어요...") }
         val startReply = bleClient.exchange(GlassesCommands.requestLinkSecurity(), Cmd.LINK_SECURITY)
         Log.i(TAG, "BLE 0x69 start reply: ${startReply?.payload?.joinToString("") { "%02x".format(it) }}")
 
@@ -775,8 +838,8 @@ class GlassSessionService : Service() {
             Log.i(TAG, "Starting BLE-first CTKD bond repair for $mac")
             SessionStateHolder.update {
                 it.copy(
-                    statusLine = "BLE 암호화 재페어링 중 (기존 Classic 본드 정리)...",
-                    authStatusText = "BLE 암호화 재페어링 진행 중..."
+                    statusLine = "안경 블루투스 연결을 다시 맞추고 있어요...",
+                    authStatusText = "보안 연결 재설정 중..."
                 )
             }
             bleClient.disconnect()
@@ -793,8 +856,8 @@ class GlassSessionService : Service() {
             if (!unbonded) {
                 SessionStateHolder.update {
                     it.copy(
-                        statusLine = "안드로이드 블루투스 설정에서 안경 등록 해제 후 앱에서 다시 연결해 주세요",
-                        authStatusText = "BLE 미암호화 (0x73 [26,00]) — 블루투스 설정에서 등록 해제 후 재연결 필요"
+                        statusLine = "폰 블루투스 설정에서 안경을 지운 뒤 다시 연결해 주세요",
+                        authStatusText = "블루투스 재연결 필요"
                     )
                 }
                 // Reconnect GATT anyway so basic battery/status still works
@@ -804,7 +867,7 @@ class GlassSessionService : Service() {
 
             // Give Android BT stack & glasses Classic ACL time to drop cleanly before BLE-first reconnect
             delay(1_800L)
-            SessionStateHolder.update { it.copy(statusLine = "BLE 우선 재연결 및 암호화 페어링 중...") }
+            SessionStateHolder.update { it.copy(statusLine = "안경에 다시 연결하고 있어요...") }
             bleClient.connect(mac, autoConnect = false)
         } finally {
             // Keep isRepairingBond true until reconnect kicks off; clear after short grace window
@@ -824,16 +887,22 @@ class GlassSessionService : Service() {
         val provider: TicketProvider = autoProvider ?: run {
             val raw = prefs.manualTicketJson.trim()
             if (raw.isEmpty()) {
-                SessionStateHolder.update { it.copy(authStatusText = "티켓 미설정") }
+                probeGateWithoutTicketLocked(updateUiWhenLocked = true)
                 return
             }
             runCatching { ManualTicketProvider.from(raw) }.getOrElse { e ->
-                SessionStateHolder.update { it.copy(authStatusText = "티켓 형식 오류: ${e.message}") }
+                SessionStateHolder.update {
+                    it.copy(
+                        gateUnlocked = false,
+                        needsUnlockGuide = true,
+                        authStatusText = "인증 키 형식이 올바르지 않아요"
+                    )
+                }
                 return
             }
         }
         SessionStateHolder.update {
-            it.copy(authStatusText = if (usingAuto) "자동 티켓 확인 및 인증 중..." else "인증 중...")
+            it.copy(authStatusText = if (usingAuto) "안경 인증 확인 중..." else "인증 키 확인 중...")
         }
         val offsetSec = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
         // Probe gate immediately after 0x72 (before any local-time 0x40 restore) so we can verify
@@ -866,8 +935,8 @@ class GlassSessionService : Service() {
                 // Firmware requires a physical button press on the glasses (within ~20s) to confirm `0x71 [02]`.
                 SessionStateHolder.update {
                     it.copy(
-                        statusLine = "안경 버튼을 1회 눌러 OpenLens 등록을 확인해 주세요 (20초 이내)",
-                        authStatusText = "안경 버튼 1회 확인 대기 중 (0x71)..."
+                        statusLine = "안경 버튼을 한 번 눌러 등록을 확인해 주세요 (20초 이내)",
+                        authStatusText = "안경 버튼 1회 확인 기다리는 중..."
                     )
                 }
                 ensureForeground("안경 버튼을 1회 눌러 등록을 확인해 주세요")
@@ -882,7 +951,7 @@ class GlassSessionService : Service() {
                     val recheck = bleClient.exchange(GlassesCommands.userBindVerify(localBindId), Cmd.USER_BIND)
                     Log.i(TAG, "UserBind 0x71 recheck: raw=${recheck?.payload?.joinToString("") { "%02x".format(it) }}")
                     SessionStateHolder.update {
-                        it.copy(statusLine = "안경 등록 및 인증 완료 · AI 버튼 1회로 시작")
+                        it.copy(statusLine = "준비 완료 · 안경 버튼을 눌러 말해 보세요")
                     }
                     ensureForeground("안경 연결됨 · 대기 중")
                     return true
@@ -942,15 +1011,15 @@ class GlassSessionService : Service() {
             }
         }
         val text = when {
-            bindBlockedByOtherApp -> "다른 앱 바인딩 잠금(0x71) — 안경 초기화 또는 이전 바인딩 해제 필요"
-            bindTimedOut -> "안경 버튼 확인 시간 초과 — 제어 탭에서 '지금 인증'을 눌러 다시 시도하세요"
-            outcome == AuthOutcome.Passed -> if (usingAuto) "인증 및 바인딩 완료 (48시간 자동 갱신)" else "인증 및 바인딩 완료 (Mode 2)"
-            outcome == AuthOutcome.Rejected -> "인증 거부됨 — 티켓이 이 안경(MAC)의 것인지 확인하세요"
-            outcome == AuthOutcome.NoTicket -> if (usingAuto) "티켓 자동 발급 실패 — 네트워크 연결을 확인하세요" else "티켓 없음"
-            outcome is AuthOutcome.Expired -> "티켓 만료됨 — 새 티켓이 필요합니다 (48시간 유효)"
-            outcome is AuthOutcome.Timeout -> "시간 초과 (${outcome.step.name})"
-            outcome is AuthOutcome.ProtocolError -> "프로토콜 오류 (${outcome.detail})"
-            else -> "미확인"
+            bindBlockedByOtherApp -> "다른 앱에 묶여 있어요 — 안경 초기화나 이전 앱 연결 해제가 필요해요"
+            bindTimedOut -> "안경 버튼 확인 시간이 지났어요 — 다시 시도해 주세요"
+            outcome == AuthOutcome.Passed -> "연결 준비 완료"
+            outcome == AuthOutcome.Rejected -> "인증이 거부됐어요 — 인증 키를 확인해 주세요"
+            outcome == AuthOutcome.NoTicket -> if (usingAuto) "인터넷 연결을 확인한 뒤 다시 시도해 주세요" else "안경 잠금 해제 필요"
+            outcome is AuthOutcome.Expired -> "인증 키가 만료됐어요 — 새 키가 필요해요"
+            outcome is AuthOutcome.Timeout -> "안경 응답이 늦어지고 있어요 — 다시 시도해 주세요"
+            outcome is AuthOutcome.ProtocolError -> "안경과 통신 중 오류가 났어요"
+            else -> "확인 중"
         }
         gatePassed = outcome is AuthOutcome.Passed && !bindBlockedByOtherApp && !bindTimedOut
         lastAuthFailed = bindBlockedByOtherApp || bindTimedOut ||
@@ -960,9 +1029,11 @@ class GlassSessionService : Service() {
         Log.i(TAG, "Auth outcome: $outcome (auto=$usingAuto)")
         SessionStateHolder.update {
             it.copy(
+                gateUnlocked = gatePassed,
+                needsUnlockGuide = !gatePassed && !usingAuto,
                 authStatusText = text,
                 statusLine = if (gatePassed && sessionState == SessionState.Idle) {
-                    "안경 연결됨 · AI 버튼 1회로 시작"
+                    getString(R.string.svc_ready)
                 } else {
                     it.statusLine
                 }
@@ -1013,9 +1084,9 @@ class GlassSessionService : Service() {
                 audioLinkConnected = linked,
                 statusLine = when {
                     sessionState != SessionState.Idle || !gatePassed -> it.statusLine
-                    linked -> "안경 연결됨 · AI 버튼 1회로 시작"
-                    gaveUp -> "안경 오디오(블루투스) 끊김 — 블루투스 설정에서 다시 연결하세요"
-                    else -> "안경 오디오(블루투스) 끊김 — 다시 연결하는 중"
+                    linked -> getString(R.string.svc_ready)
+                    gaveUp -> "안경 소리가 끊겼어요 — 폰 블루투스에서 다시 연결해 주세요"
+                    else -> "안경 소리를 다시 연결하고 있어요..."
                 }
             )
         }
@@ -1092,8 +1163,8 @@ class GlassSessionService : Service() {
             loader.firstNotNullOfOrNull { factory ->
                 factory.create(
                     deviceMac = activeMac,
-                    cachedTicketJson = prefs.manualTicketJson.ifBlank { null },
-                    onSaveCache = { json -> prefs.manualTicketJson = json }
+                    cachedTicketJson = prefs.autoTicketCacheJson.ifBlank { null },
+                    onSaveCache = { json -> prefs.autoTicketCacheJson = json }
                 )
             }
         }.onFailure {
@@ -1313,25 +1384,25 @@ class GlassSessionService : Service() {
                             // do NOT open a SoftAP WifiNetworkSpecifier dialog—WifiP2pManager connects silently.
                             Log.i(TAG, "Glasses Wi-Fi P2P ready (name=${event.credentials.ssid}) — WifiP2pManager connecting without popup")
                             SessionStateHolder.update {
-                                it.copy(statusLine = "연속 시야(Wi-Fi Direct) 페어링 중...")
+                                it.copy(statusLine = "실시간 화면을 연결하고 있어요...")
                             }
                         } else {
                             SessionStateHolder.update {
-                                it.copy(statusLine = "연속 시야 SoftAP 연결 중 (${event.credentials.ssid})...")
+                                it.copy(statusLine = "안경 카메라에 연결하고 있어요...")
                             }
                             scope.launch {
                                 val net = rtspBinder.connectSoftAp(event.credentials, timeoutMs = 15_000L)
                                 if (sessionState != SessionState.LiveVision) return@launch
                                 if (net != null) {
                                     SessionStateHolder.update {
-                                        it.copy(statusLine = "SoftAP 연결됨 — RTSP 스트림 대기 중...")
+                                        it.copy(statusLine = "카메라 연결됨 · 화면을 불러오고 있어요...")
                                     }
                                     val url = lastRtspUrl ?: waitForRtspIpOrDefault()
                                     if (sessionState == SessionState.LiveVision) {
                                         startRtspStreamIfIdle(url, useSoftApNetwork = true)
                                     }
                                 } else {
-                                    startBleContinuousVisionFallback("SoftAP 연결 시간 초과 — BLE 연속 스냅샷(960×720)으로 전환")
+                                    startBleContinuousVisionFallback("연속 사진 모드로 전환했어요")
                                 }
                             }
                         }
@@ -1344,7 +1415,7 @@ class GlassSessionService : Service() {
                         if (event.isBleEncrypted) {
                             bleEncryptWaiter?.complete(true)
                             SessionStateHolder.update {
-                                it.copy(statusLine = "안경 연결됨 (BLE 암호화 완료) · AI 버튼 1회로 시작")
+                                it.copy(statusLine = if (gatePassed) "준비 완료 · 안경 버튼을 눌러 말해 보세요" else "안경 보안 연결 완료")
                             }
                             if (prev == false && authAttempted) {
                                 scope.launch {
@@ -1370,8 +1441,12 @@ class GlassSessionService : Service() {
                         if (sessionState == SessionState.LiveVision && (p2pConnected || rtspBinder.localNetwork != null)) {
                             startRtspStreamIfIdle(event.rtspUrl, useSoftApNetwork = !p2pConnected)
                         } else {
-                            SessionStateHolder.update { it.copy(statusLine = "RTSP IP 수신 (${event.rtspUrl})") }
+                            SessionStateHolder.update { it.copy(statusLine = "안경 카메라 준비 완료") }
                         }
+                    }
+
+                    is GlassesEvent.Malformed -> {
+                        Log.w(TAG, "BLE RX Malformed cmd=0x%02x (%dB): %s".format(event.cmd, event.payload.size, event.reason))
                     }
 
                     else -> Unit
@@ -1486,6 +1561,11 @@ class GlassSessionService : Service() {
         val fastMode = event.fastMode
         snapshotAssembler.reset()
         snapshotFastMode = fastMode
+        Log.i(
+            TAG,
+            "SnapshotReady: fastMode=$fastMode chunkCount=${event.chunkCount} " +
+                "pendingTool=${pendingToolSnapshot != null} pendingSnap=${pendingSnapshot != null} loop=$continuousBleSnapPending"
+        )
         // The glasses captured an image, which proves the firmware gate is open.
         if (!gatePassed) {
             gatePassed = true
@@ -1522,9 +1602,14 @@ class GlassSessionService : Service() {
         // need the microphone off, so reopen it now instead of after the whole transfer.
         snapshotReadyAtMs = System.currentTimeMillis()
         snapshotMicFramesAtReady = debugOpusFrames
-        // While RTSP is starting up (LiveVision without the snapshot loop) the microphone stays off.
+        // Keep BLE bandwidth 100% dedicated to chunk transfer during one-off snapshots (both voice
+        // `capture_snapshot` tool calls and button/UI snapshots): reopening the 50fps Opus mic
+        // (`0x07`) mid-transfer congests the 182B/notif BLE link and causes repeated 600ms chunk
+        // stalls / timeouts. The tool call's `finally` block (or `handleThumbnailChunk` for button
+        // snapshots) reopens the mic immediately once the JPEG finishes arriving.
         val rtspStarting = sessionState == SessionState.LiveVision && bleVisionLoopJob?.isActive != true
-        if (pausedMicForCamera && sessionState != SessionState.Idle && !rtspStreamingActive && !rtspStarting) {
+        val dedicatedTransferInFlight = pendingToolSnapshot != null || pendingSnapshot != null
+        if (pausedMicForCamera && !dedicatedTransferInFlight && sessionState != SessionState.Idle && !rtspStreamingActive && !rtspStarting) {
             resumeContinuousMicAfterCamera(duringLiveVision = true)
         }
         // Give the transfer its own full watchdog period (the resume above cancels the running one,
@@ -1557,11 +1642,19 @@ class GlassSessionService : Service() {
         // A chunk with no transfer in flight, or an empty one (total 0), is a stray. Answering it
         // with "next chunk, please" starts a request ping-pong that never ends and walks the index
         // far past the image, so it is dropped without a reply.
-        if (chunk.total == 0 || System.currentTimeMillis() > snapshotTransferUntilMs) return
+        val now = System.currentTimeMillis()
+        if (chunk.total == 0 || now > snapshotTransferUntilMs) {
+            Log.w(TAG, "Dropping stray thumbnail chunk idx=${chunk.index}/${chunk.total} len=${chunk.data.size} expired=${now > snapshotTransferUntilMs}")
+            return
+        }
         val sameImage = snapshotAssembler.expectedChunks == chunk.total
         val before = snapshotAssembler.receivedChunks
         val assembled = snapshotAssembler.offer(chunk)
         if (assembled == null) {
+            val received = snapshotAssembler.receivedChunks
+            if (received == 1 || received % 15 == 0) {
+                Log.d(TAG, "Snapshot progress: $received/${chunk.total} (idx=${chunk.index}, len=${chunk.data.size}, ${now - snapshotReadyAtMs}ms)")
+            }
             if (!snapshotFastMode) {
                 // A second answer to a chunk that was asked for twice: the first one already moved
                 // the transfer on, so asking again here would double every request from now on.
@@ -1839,12 +1932,12 @@ class GlassSessionService : Service() {
     private fun warnGateClosed() {
         val hasTicket = canAuthenticate()
         val message = when {
-            !hasTicket -> "안경 인증 필요 — 제어 탭에서 BLE 티켓을 넣어 주세요"
-            else -> "안경 인증 실패 — ${SessionStateHolder.state.value.authStatusText}"
+            !hasTicket -> "기본 안경 앱을 한 번 연결해 잠금을 풀어 주세요"
+            else -> SessionStateHolder.state.value.authStatusText
         }
         Log.w(TAG, "Trigger ignored, gate closed: $message")
         cuePlayer.play(SoundCue.ERROR)
-        SessionStateHolder.update { it.copy(isActive = false, statusLine = message) }
+        SessionStateHolder.update { it.copy(isActive = false, needsUnlockGuide = !hasTicket, statusLine = message) }
         ensureForeground(message)
     }
 
@@ -1866,9 +1959,9 @@ class GlassSessionService : Service() {
                 if (mac.isNotBlank()) connectToDevice(mac.uppercase())
                 return
             }
-            // Gate state unknown or last attempt failed: authenticate now instead of failing blind.
-            if ((!authAttempted || lastAuthFailed) && canAuthenticate()) {
-                SessionStateHolder.update { it.copy(statusLine = "안경 인증 확인 중...") }
+            // Gate state unknown or last attempt failed: authenticate or re-probe now instead of failing blind.
+            if (!authAttempted || lastAuthFailed) {
+                SessionStateHolder.update { it.copy(statusLine = "안경 준비 상태를 확인하고 있어요...") }
                 runAuthHandshake()
             }
             if (!gatePassed && isGateKnownClosed()) {
@@ -1969,7 +2062,7 @@ class GlassSessionService : Service() {
                         continue
                     }
                     SessionStateHolder.update {
-                        it.copy(isLiveVisionOn = true, statusLine = "연속 시야(Wi-Fi Direct) 자동 연결 중...")
+                        it.copy(isLiveVisionOn = true, statusLine = "실시간 화면을 켜고 있어요...")
                     }
                     rtspP2pJob = scope.launch {
                         pauseContinuousMicForCamera()
@@ -1987,14 +2080,14 @@ class GlassSessionService : Service() {
                             p2pConnected = true
                             startRtspHeartbeatLoop()
                             SessionStateHolder.update {
-                                it.copy(statusLine = "Wi-Fi Direct 연결됨 — RTSP 영상 시작 중...")
+                                it.copy(statusLine = "안경 카메라 연결됨 · 화면을 불러오고 있어요...")
                             }
                             val url = resolveP2pRtspUrl(p2p.isGroupOwner, p2p.groupOwnerIp)
                             if (sessionState == SessionState.LiveVision) {
                                 startRtspStreamIfIdle(url, useSoftApNetwork = false)
                             }
                         } else {
-                            startBleContinuousVisionFallback("Wi-Fi Direct 시간 초과 — BLE 연속 스냅샷(960×720)으로 전환")
+                            startBleContinuousVisionFallback("연속 사진 모드로 전환했어요")
                         }
                     }
                 }
@@ -2006,16 +2099,6 @@ class GlassSessionService : Service() {
                         scope.launch {
                             delay(400L)
                             resumeContinuousMicAfterCamera()
-                        }
-                    }
-                }
-
-                SessionEffect.TriggerHaWebhook -> {
-                    scope.launch {
-                        val res = phoneActions.execute("trigger_ha_webhook", JsonObject(emptyMap()))
-                        val ok = res["ok"]?.toString() == "true"
-                        SessionStateHolder.update {
-                            it.copy(statusLine = if (ok) "Home Assistant 웹훅 실행됨" else "HA 웹훅 실패 (설정 확인)")
                         }
                     }
                 }
@@ -2032,7 +2115,7 @@ class GlassSessionService : Service() {
                 bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.END))
                 syncSessionUiFlags(SessionState.Idle)
                 SessionStateHolder.update {
-                    it.copy(statusLine = "제어 탭에서 Gemini API 키를 먼저 입력하세요")
+                    it.copy(statusLine = getString(R.string.svc_need_api_key))
                 }
             }
             return
@@ -2268,9 +2351,14 @@ class GlassSessionService : Service() {
     private fun scheduleSnapshotResumeWatchdog() {
         snapshotResumeWatchdogJob?.cancel()
         snapshotResumeWatchdogJob = scope.launch {
-            delay(7_500L)
+            delay(SNAPSHOT_WATCHDOG_MS)
             if (pendingSnapshot == null && !pausedMicForCamera) return@launch
-            Log.w(TAG, "Snapshot timed out after 7.5s in $sessionState — clearing it")
+            // If chunks are still actively arriving inside the transfer window, give them one more grace window.
+            if (System.currentTimeMillis() < snapshotTransferUntilMs) {
+                delay(SNAPSHOT_CHUNK_GAP_MS + 1_000L)
+                if (pendingSnapshot == null && !pausedMicForCamera) return@launch
+            }
+            Log.w(TAG, "Snapshot timed out after ${SNAPSHOT_WATCHDOG_MS}ms in $sessionState — clearing it")
             pendingSnapshot = null
             snapshotTransferUntilMs = 0L
             relaxBleLinkIfIdle()
@@ -2344,7 +2432,7 @@ class GlassSessionService : Service() {
         bleVisionLoopJob?.cancel()
         bleVisionLoopJob = null
         continuousBleSnapPending = false
-        SessionStateHolder.update { it.copy(statusLine = "연속 시야 RTSP 1fps (고화질) 연결 중...") }
+        SessionStateHolder.update { it.copy(statusLine = "실시간 화면을 불러오고 있어요...") }
         scope.launch {
             if (initialDelayMs > 0L) delay(initialDelayMs)
             if (sessionState != SessionState.LiveVision || !rtspStreamingActive) return@launch
@@ -2364,11 +2452,11 @@ class GlassSessionService : Service() {
                         SessionStateHolder.update {
                             it.copy(
                                 statusLine = when {
-                                    rtspMicActive -> "연속 시야 실시간 영상 · 안경 마이크(Wi-Fi) 대화 중"
-                                    localMic.isRunning -> "연속 시야 실시간 영상 · 폰 마이크로 대화 중"
-                                    else -> "연속 시야 실시간 영상 스트리밍 중"
+                                    rtspMicActive -> "실시간 화면으로 함께 보고 있어요"
+                                    localMic.isRunning -> "실시간 화면 켜짐 · 폰 마이크로 듣고 있어요"
+                                    else -> "실시간 화면을 보고 있어요"
                                 },
-                                lastSnapshotInfo = "${(jpeg.size / 1024).coerceAtLeast(1)} KB · RTSP 1fps"
+                                lastSnapshotInfo = "실시간 화면 전송 중"
                             )
                         }
                     }
@@ -2387,7 +2475,7 @@ class GlassSessionService : Service() {
                             startRtspStream(altUrl, useSoftApNetwork = useSoftApNetwork, initialDelayMs = 300L)
                         } else {
                             rtspStreamingActive = false
-                            startBleContinuousVisionFallback("RTSP 오류($err) — BLE 연속 스냅샷(960×720)으로 전환")
+                            startBleContinuousVisionFallback("연속 사진 모드로 전환했어요")
                         }
                     }
                 },
@@ -2417,7 +2505,7 @@ class GlassSessionService : Service() {
         }
         when (route) {
             FallbackMicRoute.DEVICE_MIC -> {
-                SessionStateHolder.update { it.copy(statusLine = "연속 시야 실시간 영상 · 폰 마이크로 대화 중") }
+                SessionStateHolder.update { it.copy(statusLine = getString(R.string.svc_live_vision_phone_mic)) }
                 scope.launch {
                     delay(1_200L)
                     if (localMic.isRunning && localMic.isSilencedBySystem() && !fgsMicrophoneType) {
@@ -2651,6 +2739,14 @@ class GlassSessionService : Service() {
                     val jpeg = withTimeoutOrNull(SNAPSHOT_TOOL_WAIT_MS) { deferred.await() }
                     if (pendingToolSnapshot === deferred) pendingToolSnapshot = null
                     if (jpeg == null) {
+                        Log.w(
+                            TAG,
+                            "capture_snapshot TIMEOUT after ${SNAPSHOT_TOOL_WAIT_MS}ms: " +
+                                "received=${snapshotAssembler.receivedChunks}/${snapshotAssembler.expectedChunks}, " +
+                                "missing=${snapshotAssembler.missingIndices().take(5)}, " +
+                                "crcErrors=${bleClient.reassemblerCrcErrors}, " +
+                                "fastMode=$snapshotFastMode"
+                        )
                         // Whatever still arrives belongs to nobody: drop its chunks and its capture-done.
                         snapshotTransferUntilMs = 0L
                         orphanSnapshotUntilMs = System.currentTimeMillis() + ORPHAN_SNAPSHOT_WINDOW_MS
@@ -2764,6 +2860,21 @@ class GlassSessionService : Service() {
             buildJsonObject {
                 put("ok", JsonPrimitive(true))
                 put("message", JsonPrimitive("연속 시야 모드를 종료했습니다."))
+            }
+        }
+
+        "end_conversation" -> {
+            val stopGen = liveSessionGen
+            scope.launch {
+                // Give the model ~2.4s to finish a short goodbye before closing the session.
+                delay(2_400L)
+                if (liveSessionGen == stopGen && sessionState != SessionState.Idle) {
+                    dispatchTrigger(TriggerInput.AiButtonSingle)
+                }
+            }
+            buildJsonObject {
+                put("ok", JsonPrimitive(true))
+                put("message", JsonPrimitive("대화를 곧 종료합니다. '네, 필요할 때 또 불러 주세요'처럼 아주 짧게 한 마디만 인사하세요."))
             }
         }
 
@@ -3072,11 +3183,11 @@ class GlassSessionService : Service() {
                 isTranslateMode = state == SessionState.Translating,
                 isLiveVisionOn = state == SessionState.LiveVision,
                 statusLine = when (state) {
-                    SessionState.Idle -> if (it.connected) "안경 연결됨 · AI 버튼 1회로 시작" else it.statusLine
-                    SessionState.Listening -> "듣는 중 · 말씀하세요"
-                    SessionState.Speaking -> "답변 중 · 버튼 1회로 종료"
-                    SessionState.Translating -> "동시통역 실행 중"
-                    SessionState.LiveVision -> "연속 시야(RTSP) 대화 중"
+                    SessionState.Idle -> if (it.connected) getString(R.string.svc_ready) else it.statusLine
+                    SessionState.Listening -> getString(R.string.svc_listening)
+                    SessionState.Speaking -> getString(R.string.svc_speaking)
+                    SessionState.Translating -> getString(R.string.svc_translating)
+                    SessionState.LiveVision -> getString(R.string.svc_live_vision_streaming)
                 }
             )
         }
@@ -3097,7 +3208,7 @@ class GlassSessionService : Service() {
         "start_navigation" -> "길안내"
         "save_note" -> "메모 저장"
         "add_calendar_event" -> "일정 추가"
-        "trigger_ha_webhook" -> "스마트홈"
+        "end_conversation" -> "대화 종료"
         "set_timer" -> "타이머"
         "set_alarm" -> "알람"
         "control_media" -> "미디어 제어"
@@ -3258,8 +3369,10 @@ class GlassSessionService : Service() {
         private const val SNAPSHOT_CHUNK_RETRIES = 5
         /** Pause before a failed capture is retried (the camera stays locked for under a second). */
         private const val SNAPSHOT_RETRY_DELAY_MS = 900L
-        /** capture_snapshot waits this long: capture 2.4 s + transfer 4.5 s, twice if retried. */
-        private const val SNAPSHOT_TOOL_WAIT_MS = 15_000L
+        /** capture_snapshot waits this long: capture ~2.4 s + q=5 transfer ~6-12 s, with retry headroom. */
+        private const val SNAPSHOT_TOOL_WAIT_MS = 25_000L
+        /** Watchdog for button/UI one-off snapshots before forcibly clearing and reopening the mic. */
+        private const val SNAPSHOT_WATCHDOG_MS = 18_000L
         /** A second capture_snapshot this soon after a delivered photo reuses that photo. */
         private const val SNAPSHOT_REPEAT_GUARD_MS = 4_000L
         /** "realtime_delay" delivery: pause between the realtime frame and the tool response. */

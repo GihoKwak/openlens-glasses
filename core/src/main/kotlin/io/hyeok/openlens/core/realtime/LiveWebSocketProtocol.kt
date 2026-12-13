@@ -37,7 +37,6 @@ object LiveWebSocketProtocol {
         const val TAKE_PHOTO = "take_photo"
         const val KEEP_SNAPSHOT = "keep_snapshot"
         const val START_VIDEO = "start_video"
-        const val TRIGGER_HA_WEBHOOK = "trigger_ha_webhook"
         const val SET_TIMER = "set_timer"
         const val SET_ALARM = "set_alarm"
         const val CONTROL_MEDIA = "control_media"
@@ -47,6 +46,7 @@ object LiveWebSocketProtocol {
         const val MAKE_CALL = "make_call"
         const val SEND_SMS = "send_sms"
         const val GET_DEVICE_STATUS = "get_device_status"
+        const val END_CONVERSATION = "end_conversation"
         const val WEB_SEARCH = "web_search"
     }
 
@@ -111,11 +111,6 @@ object LiveWebSocketProtocol {
             Param("durationSeconds", "INTEGER", "Optional recording length in seconds.")
         )
         fn(
-            Tools.TRIGGER_HA_WEBHOOK,
-            "Trigger a user-configured Home Assistant smart home automation webhook.",
-            Param("name", "STRING", "Configured webhook name; omit for the default.")
-        )
-        fn(
             Tools.SET_TIMER,
             "Start a countdown timer on the paired phone/tablet (e.g., \"3분 타이머 맞춰줘\").",
             Param("seconds", "INTEGER", "Duration in seconds (e.g., 180 for 3 minutes)."),
@@ -171,6 +166,10 @@ object LiveWebSocketProtocol {
         fn(
             Tools.GET_DEVICE_STATUS,
             "Check current phone battery level, charging state, glasses battery level, and current media volume."
+        )
+        fn(
+            Tools.END_CONVERSATION,
+            "End and close the current AI voice conversation when the user clearly says they are done (e.g., \"대화 끝\", \"그만\", \"종료해 줘\", \"이제 꺼 줘\", \"고마워 잘 있어\")."
         )
         if (includeWebSearch) {
             fn(

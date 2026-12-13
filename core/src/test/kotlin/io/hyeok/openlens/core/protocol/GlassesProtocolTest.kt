@@ -34,8 +34,8 @@ class GlassesProtocolTest {
     fun `camera command builders`() {
         assertEquals("020101", GlassesCommands.takePhoto().payload.toHex())
         assertEquals("020119", GlassesCommands.takePhotoInChat().payload.toHex())
-        assertEquals("0201060606", GlassesCommands.captureSnapshot().payload.toHex())
-        assertEquals("02011a0606", GlassesCommands.captureSnapshotInChat().payload.toHex())
+        assertEquals("0201060505", GlassesCommands.captureSnapshot().payload.toHex())
+        assertEquals("02011a0505", GlassesCommands.captureSnapshotInChat().payload.toHex())
         assertEquals("020b0505", GlassesCommands.setSnapshotQuality().payload.toHex())
         assertEquals("02010701", GlassesCommands.startContinuousAiVoice().payload.toHex())
         assertEquals("02010b", GlassesCommands.stopAiVoice().payload.toHex())

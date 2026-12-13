@@ -1,4 +1,358 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OpenLens</string>
+
+    <!-- Bottom navigation & top titles -->
+    <string name="tab_live">Talk</string>
+    <string name="tab_timeline">History</string>
+    <string name="tab_gallery">Album</string>
+    <string name="tab_settings">Settings</string>
+    <string name="title_timeline">History</string>
+    <string name="title_gallery">Photos &amp; Videos</string>
+    <string name="title_settings">Settings</string>
+
+    <!-- Status pill -->
+    <string name="status_connecting">Connecting</string>
+    <string name="status_needs_unlock">Unlock Needed</string>
+    <string name="status_connected_default">Glasses Connected</string>
+    <string name="status_disconnected">Not Connected</string>
+
+    <!-- Common buttons -->
+    <string name="action_back">Back</string>
+    <string name="action_list">List</string>
+    <string name="action_skip">Skip</string>
+    <string name="action_save">Save</string>
+    <string name="action_apply">Apply</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_close">Close</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_select">Select</string>
+    <string name="action_done">Done</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_confirm">Check</string>
+    <string name="action_change">Change</string>
+    <string name="action_input">Enter</string>
+    <string name="action_setup">Setup</string>
+
+    <!-- Live screen -->
+    <string name="mode_ai_chat">AI Chat</string>
+    <string name="mode_translate">Translate</string>
+    <string name="badge_ai_mode">AI Chat Mode</string>
+    <string name="badge_translate_mode">Live Translate Mode</string>
+    <string name="hero_connecting">Connecting to glasses</string>
+    <string name="hero_disconnected">Glasses not connected</string>
+    <string name="hero_translating">Translating live</string>
+    <string name="hero_live_vision">Watching with you</string>
+    <string name="hero_listening">Listening</string>
+    <string name="hero_ready_translate">Ready to translate</string>
+    <string name="hero_ready_chat">Ready to talk</string>
+    <string name="quiet_mode_pill">Quiet Mode · Captions only</string>
+    <string name="tile_snapshot_title">Look &amp; Ask</string>
+    <string name="tile_snapshot_sub">Snap one photo &amp; ask</string>
+    <string name="tile_vision_on">Stop Live View</string>
+    <string name="tile_vision_off">Live View</string>
+    <string name="tile_vision_sub_on">Streaming now</string>
+    <string name="tile_vision_sub_off">Talk while watching</string>
+
+    <!-- Live setup & unlock banners -->
+    <string name="setup_banner_both">2 quick steps before you start</string>
+    <string name="setup_banner_glasses">Pick your smart glasses first</string>
+    <string name="setup_banner_key">Add your free Google AI key</string>
+    <string name="setup_banner_sub">Follow the 1-minute guide to start talking right away.</string>
+    <string name="setup_banner_cta">Start 1-Minute Setup</string>
+    <string name="unlock_card_title">One quick unlock step needed</string>
+    <string name="unlock_card_steps">1. Open your stock glasses app until it shows Connected\n2. Swipe the stock app closed from Recents\n3. Return here — OpenLens unlocks automatically</string>
+    <string name="unlock_card_cta">Check Unlock Status</string>
+    <string name="toast_rechecking_unlock">Checking glasses unlock status...</string>
+
+    <!-- Live conversation & examples -->
+    <string name="live_chat_header">Current Conversation</string>
+    <string name="examples_header">Try saying this with your glasses</string>
+    <string name="ex_look_title">Look &amp; Ask</string>
+    <string name="ex_look_sub">\"What is this?\" · \"Read &amp; translate this menu\"</string>
+    <string name="ex_vision_title">Live Camera View</string>
+    <string name="ex_vision_sub">\"Turn on live camera\" · Continuous view (uses phone mic)</string>
+    <string name="ex_capture_title">Photos &amp; Videos</string>
+    <string name="ex_capture_sub">\"Take a photo\" · \"Record a video\" (import in Album)</string>
+    <string name="ex_translate_title">Real-Time Translation</string>
+    <string name="ex_translate_sub">Switch to Translate above to hear foreign speech in your language</string>
+    <string name="ex_phone_title">Hands-Free Phone Controls</string>
+    <string name="ex_phone_sub">\"Navigate to Seoul Station\" · \"5-min timer\" · \"Flashlight on\"</string>
+    <string name="ex_search_title">Web Search &amp; Voice End</string>
+    <string name="ex_search_sub">\"What\'s the weather today?\" · Say \"End conversation\" to stop</string>
+
+    <!-- Developer & Copyright footer -->
+    <string name="footer_copyright">© 2026 Hyeok Yoo (나아가자) · Apache-2.0</string>
+    <string name="footer_independent">Independent open-source project · Unaffiliated with any manufacturer</string>
+    <string name="footer_developed_by">Developed by Hyeok Yoo (나아가자)</string>
+    <string name="footer_apache_license">© 2026 Hyeok Yoo · Apache License 2.0</string>
+
+    <!-- GitHub Star sheet -->
+    <string name="star_sheet_title">OpenLens is free &amp; open source</string>
+    <string name="star_sheet_body">Built by an indie developer with no ads and no subscription. If OpenLens helps you get more out of your smart glasses, leaving a Star on GitHub means a lot.</string>
+    <string name="star_sheet_cta">Star on GitHub</string>
+    <string name="star_sheet_later">Later</string>
+    <string name="star_sheet_never">Don\'t show again</string>
+
+    <!-- Onboarding -->
+    <string name="ob_step1_badge">Step 1 · Glasses</string>
+    <string name="ob_step1_title">Pick your\nsmart glasses</string>
+    <string name="ob_step1_sub">Turn on your glasses, pair them in Bluetooth settings, then tap them below.</string>
+    <string name="ob_perm_title">Bluetooth &amp; mic permissions needed</string>
+    <string name="ob_perm_sub">Allow permissions so OpenLens can find your glasses and hear your voice.</string>
+    <string name="ob_perm_cta">Allow Permissions</string>
+    <string name="ob_paired_header">Paired Bluetooth Devices</string>
+    <string name="ob_find_header">Find Glasses</string>
+    <string name="ob_no_devices_title">No paired devices found yet</string>
+    <string name="ob_no_devices_sub">Pair your glasses in Bluetooth Settings below, or tap Scan Nearby.</string>
+    <string name="ob_device_default_name">Smart Glasses</string>
+    <string name="ob_device_connected">Connected</string>
+    <string name="ob_device_connecting">Connecting...</string>
+    <string name="ob_device_selected">Selected</string>
+    <string name="ob_device_tap_select">Tap to select</string>
+    <string name="ob_scan_stop">Stop Scan</string>
+    <string name="ob_scan_start">Scan Nearby</string>
+    <string name="ob_bt_settings">Bluetooth Settings</string>
+    <string name="ob_next">Continue</string>
+    <string name="ob_pick_later">I\'ll pick glasses later</string>
+
+    <string name="ob_step2_badge">Step 2 · AI Key</string>
+    <string name="ob_step2_title">Add your free\nGoogle AI key</string>
+    <string name="ob_step2_sub">Free with any Google account. Your key is encrypted and stored only on this phone.</string>
+    <string name="ob_key_step1">Tap the button below to open Google AI Studio</string>
+    <string name="ob_key_step2">Sign in, tap \'Create API key\', and copy it</string>
+    <string name="ob_key_step3">Return here and tap \'Paste\' below</string>
+    <string name="ob_get_key_cta">Get Free Google API Key</string>
+    <string name="ob_key_label_saved">AI Key (Saved)</string>
+    <string name="ob_key_label">Copied API Key</string>
+    <string name="ob_key_placeholder_saved">Paste a new key to replace it</string>
+    <string name="ob_key_placeholder">Paste key starting with AIza...</string>
+    <string name="ob_paste_ok">Pasted! Tap below to save.</string>
+    <string name="ob_paste_check">Pasted. Please check that it starts with AIza.</string>
+    <string name="ob_paste_empty">Clipboard is empty. Copy your key from Google AI Studio first.</string>
+    <string name="ob_key_hint_format">Keys usually start with \'AIza\'.</string>
+    <string name="ob_key_hint_valid">Looks valid! Tap below to save and continue.</string>
+    <string name="ob_key_hint_saved">A key is already saved. You can continue as-is.</string>
+    <string name="ob_save_next">Save &amp; Continue</string>
+    <string name="ob_key_later">I\'ll add it later</string>
+
+    <string name="ob_step3_badge">Step 3 · Ready!</string>
+    <string name="ob_step3_title">Put your phone in\nyour pocket</string>
+    <string name="ob_step3_sub">Remember these 3 quick actions to use AI hands-free anywhere.</string>
+    <string name="ob_guide_btn1_title">Press rear AI button 1x</string>
+    <string name="ob_guide_btn1_desc">Start talking to AI · Say \"End conversation\" when done</string>
+    <string name="ob_guide_btn2_title">Press rear AI button 2x</string>
+    <string name="ob_guide_btn2_desc">Snap what\'s in front of you and ask \"What is this?\"</string>
+    <string name="ob_guide_voice_title">Ask by voice</string>
+    <string name="ob_guide_voice_desc">\"Translate this menu\", \"Navigate home\", \"5-minute timer\"</string>
+    <string name="ob_unlock_note_title">One note on newer firmware</string>
+    <string name="ob_unlock_note_body">After powering on your glasses, open your stock glasses app once until Connected, swipe it closed from Recents, then use OpenLens freely.</string>
+    <string name="ob_finish_cta">Start OpenLens</string>
+
+    <!-- Privacy & API ZDR Notice -->
+    <string name="privacy_title">Privacy &amp; Google Gemini API Notice</string>
+    <string name="privacy_intro">OpenLens has no backend server. Voice and photos go directly to your own Google Gemini API.</string>
+    <string name="privacy_bullets">• Free Tier: No Zero Data Retention (ZDR). Your voice, photos, and chats may be used by Google to improve and train models and may be reviewed by humans. Avoid sharing sensitive or confidential info.\n• Paid Tier (Billing linked, Tier 1+): Not used to train Google models. Full ZDR requires an explicitly approved Google Cloud project.</string>
+    <string name="privacy_short_sheet">Create a free key in Google AI Studio and paste it below. Stored encrypted on this device only.\nNote: Free tier has no ZDR and inputs may be used for Google model training (Paid tier is not used for training).</string>
+
+    <!-- Timeline screen -->
+    <string name="timeline_search_hint">Search past conversations or notes</string>
+    <string name="timeline_empty_title">No conversations yet</string>
+    <string name="timeline_empty_search">No matching conversations</string>
+    <string name="timeline_empty_sub">Conversations with your glasses are saved privately on this phone.</string>
+    <string name="timeline_empty_search_sub">Try searching with a different keyword.</string>
+    <string name="timeline_delete_title">Delete this conversation?</string>
+    <string name="timeline_delete_body">This conversation will be removed from your phone.</string>
+    <string name="timeline_mode_translate">Translate</string>
+    <string name="timeline_mode_snapshot">Photo Q&amp;A</string>
+    <string name="timeline_mode_note">Note</string>
+    <string name="timeline_mode_chat">Chat</string>
+    <string name="timeline_turns_count">%1$s · %2$d turns</string>
+    <string name="timeline_room_header">%1$s · %2$d turns</string>
+    <string name="timeline_continue">Continue Chat</string>
+
+    <!-- Gallery screen -->
+    <string name="gallery_glasses_title">Photos &amp; Videos on Glasses</string>
+    <string name="gallery_footer">Imported photos and videos are also saved to the OpenLens album in your Gallery.</string>
+    <string name="gallery_import_progress">Importing (%1$d/%2$d)</string>
+    <string name="gallery_import_connecting">Connecting to glasses...</string>
+    <string name="gallery_import_cta">Import from Glasses</string>
+    <string name="gallery_selected_count">%1$d selected</string>
+    <string name="gallery_long_press_hint">Long-press to select multiple items</string>
+    <string name="gallery_save_to_album">Save to Album</string>
+    <string name="gallery_delete_count">Delete (%1$d)</string>
+    <string name="gallery_album_header">My Album (%1$d)</string>
+    <string name="gallery_album_empty_title">No saved photos or videos yet</string>
+    <string name="gallery_album_empty_sub">Tap \'Import from Glasses\' above to pull media captured on your glasses.</string>
+    <string name="gallery_snap_header">AI Snapshots (%1$d)</string>
+    <string name="gallery_snap_footer">Tap any photo to ask AI about it again.</string>
+    <string name="gallery_snap_empty_title">No AI snapshots yet</string>
+    <string name="gallery_snap_empty_sub">Photos captured with rear button 2x or \'Look &amp; Ask\' appear here.</string>
+    <string name="gallery_tag_video">Video</string>
+    <string name="gallery_tag_photo">Photo</string>
+    <string name="toast_saved_gallery">Saved to Gallery (OpenLens)</string>
+
+    <!-- Settings screen -->
+    <string name="settings_sec_glasses">My Glasses</string>
+    <string name="settings_pick_glasses">Select Glasses</string>
+    <string name="settings_pick_glasses_sub">Tap to choose your smart glasses</string>
+    <string name="settings_connected_sub">Connected right now</string>
+    <string name="settings_standby_sub">Standby · Tap to change</string>
+    <string name="settings_connected_badge">Connected</string>
+    <string name="settings_auto_connect">Auto-connect when powered on</string>
+    <string name="settings_auto_connect_sub">Stays off when idle to save phone battery</string>
+    <string name="settings_companion_title">Enable auto-wake permission</string>
+    <string name="settings_companion_sub">Connects automatically when glasses turn on, even with app closed</string>
+
+    <string name="settings_sec_ai">AI Assistant</string>
+    <string name="settings_api_key">Free Google AI Key</string>
+    <string name="settings_api_key_saved">Encrypted safely on this device</string>
+    <string name="settings_api_key_missing">Required to start AI conversations</string>
+    <string name="settings_saved_badge">Saved</string>
+    <string name="settings_voice">AI Voice</string>
+    <string name="settings_voice_sub">Choose speaking tone and style</string>
+    <string name="settings_translate_lang">Translation Language</string>
+    <string name="settings_translate_lang_sub">Target language for Live Translate mode</string>
+    <string name="settings_answer_len">Answer Length</string>
+    <string name="settings_next_session_sub">Applies from the next conversation</string>
+    <string name="settings_len_brief">Brief</string>
+    <string name="settings_len_normal">Normal</string>
+    <string name="settings_len_detailed">Detailed</string>
+    <string name="settings_speech_pace">Speaking Pace</string>
+    <string name="settings_pace_normal">Normal</string>
+    <string name="settings_pace_fast">Fast</string>
+    <string name="settings_pace_very_fast">Very Fast</string>
+
+    <string name="settings_sec_comfort">Comfort &amp; Controls</string>
+    <string name="settings_quiet">Quiet Mode</string>
+    <string name="settings_quiet_sub">Mute AI voice &amp; cues for captions only in quiet places</string>
+    <string name="settings_wakeword">Voice Wake Word</string>
+    <string name="settings_wakeword_sub">Start talking hands-free without pressing a button</string>
+    <string name="settings_buttons">Customize Glasses Buttons</string>
+    <string name="settings_buttons_sub">Change rear button 1x &amp; 2x actions</string>
+
+    <string name="settings_sec_more">Help &amp; More</string>
+    <string name="settings_replay_guide">View 1-Minute Setup Guide Again</string>
+    <string name="settings_replay_guide_sub">Glasses pairing · Free AI key · Button tips</string>
+    <string name="settings_github">GitHub Project · Star</string>
+    <string name="settings_github_sub">Open source repo &amp; latest releases</string>
+    <string name="settings_advanced">Advanced Settings</string>
+    <string name="settings_advanced_sub">Diagnostics · Web search · Models · Partner auth</string>
+
+    <!-- Subpages & Sheets -->
+    <string name="sub_buttons_header">Rear (AI) Button &amp; Wake Word</string>
+    <string name="sub_buttons_footer">Front button (capture/power/call) and rear button long-press (local audio recording) are fixed by glasses firmware.</string>
+    <string name="slot_single_idle">Rear Button 1x · Idle</string>
+    <string name="slot_single_idle_sub">When pressed while waiting</string>
+    <string name="slot_single_active">Rear Button 1x · In Chat</string>
+    <string name="slot_single_active_sub">When pressed during a conversation</string>
+    <string name="slot_double">Rear Button 2x</string>
+    <string name="slot_double_sub">When double-pressed quickly</string>
+    <string name="slot_wake">Voice Wake Word</string>
+    <string name="slot_wake_sub">When wake word is detected</string>
+
+    <string name="adv_sec_ai">AI Behavior &amp; Diagnostics</string>
+    <string name="adv_selftest">Run AI Connection Check</string>
+    <string name="adv_selftest_running">Checking API key and Gemini Live servers...</string>
+    <string name="adv_selftest_sub">Verify your API key works even without glasses connected</string>
+    <string name="adv_selftest_btn_run">Test</string>
+    <string name="adv_selftest_btn_running">Testing</string>
+    <string name="adv_search">Web Search in Conversations</string>
+    <string name="adv_search_sub">Look up live weather, news, and prices via Google</string>
+    <string name="adv_proactive">Proactive Camera Responses</string>
+    <string name="adv_proactive_sub">Allow AI to speak first when the camera scene changes</string>
+    <string name="adv_echo">Open-Ear Echo Suppression</string>
+    <string name="adv_echo_sub">Mute glasses mic while AI speaks to prevent self-interruption</string>
+    <string name="adv_vision_mic">Prefer Glasses Mic in Live View</string>
+    <string name="adv_vision_mic_sub">Off: HD video + phone mic. On: periodic snapshots + glasses mic</string>
+    <string name="adv_retention">Auto-Delete AI Snapshots</string>
+    <string name="adv_retention_sub">Photos saved to Gallery or Notes are always kept</string>
+    <string name="adv_retention_never">Keep Forever</string>
+    <string name="adv_retention_days">After %1$d days</string>
+    <string name="adv_models">Custom AI Model IDs</string>
+    <string name="adv_sec_auth">Glasses Unlock &amp; Partner Auth</string>
+    <string name="adv_auth_footer">Regular users do not need a partner key — unlock once with your stock glasses app.</string>
+    <string name="adv_partner_key">Unlock Status · Partner Key</string>
+    <string name="adv_partner_auto">Auto</string>
+    <string name="adv_recheck">Re-check Glasses Unlock Status</string>
+    <string name="adv_recheck_sub">Check right now if the glasses gate is open</string>
+
+    <string name="sheet_pick_glasses_title">Select Your Glasses</string>
+    <string name="sheet_pick_glasses_sub">Pair your glasses in Android Bluetooth Settings first, then select them below.</string>
+    <string name="sheet_pick_glasses_empty">No paired Bluetooth devices found. Tap Scan Nearby or open Bluetooth Settings.</string>
+    <string name="sheet_disconnect">Disconnect Current Glasses</string>
+    <string name="sheet_voice_title">Choose AI Voice</string>
+    <string name="sheet_lang_title">Choose Translation Language</string>
+    <string name="sheet_lang_sub">Select the language you want to hear in Live Translate mode.</string>
+    <string name="sheet_ticket_title">Partner Auth Credential</string>
+    <string name="sheet_ticket_body">Leave this blank for normal use (unlock once with your stock glasses app). Only enter a credential if issued by an official partner or SDK.</string>
+    <string name="sheet_ticket_placeholder">JSON or Base64 credential</string>
+    <string name="dialog_selftest_title">AI Connection Check</string>
+    <string name="dialog_selftest_retry">Run Again</string>
+    <string name="dialog_models_title">Custom AI Models</string>
+    <string name="dialog_models_live">Live Chat Model</string>
+    <string name="dialog_models_trans">Translate Model</string>
+    <string name="dialog_models_reset">Reset to Defaults</string>
+
+    <!-- Voice choices -->
+    <string name="voice_puck_title">Bright &amp; Friendly</string>
+    <string name="voice_puck_desc">Recommended · Upbeat tone</string>
+    <string name="voice_kore_title">Calm &amp; Clear</string>
+    <string name="voice_kore_desc">Balanced and crisp</string>
+    <string name="voice_aoede_title">Warm &amp; Soft</string>
+    <string name="voice_aoede_desc">Relaxed and natural</string>
+    <string name="voice_charon_title">Deep &amp; Steady</string>
+    <string name="voice_charon_desc">Low baritone tone</string>
+    <string name="voice_fenrir_title">Strong &amp; Crisp</string>
+    <string name="voice_fenrir_desc">Easy to hear outdoors</string>
+
+    <!-- Language choices -->
+    <string name="lang_ko">Korean (한국어)</string>
+    <string name="lang_en">English</string>
+    <string name="lang_ja">Japanese (日本語)</string>
+    <string name="lang_zh">Chinese (中文)</string>
+    <string name="lang_es">Spanish (Español)</string>
+    <string name="lang_fr">French (Français)</string>
+
+    <!-- Remap choices -->
+    <string name="remap_start_voice">Start AI Chat</string>
+    <string name="remap_stop_session">Stop Session Immediately (Recommended)</string>
+    <string name="remap_stop_or_interrupt">Interrupt / Stop</string>
+    <string name="remap_snap_ask">Look &amp; Ask</string>
+    <string name="remap_snap_describe">Snap &amp; Describe Immediately</string>
+    <string name="remap_toggle_translate">Toggle Live Translate</string>
+    <string name="remap_toggle_vision">Toggle Live View</string>
+    <string name="remap_save_note">Snap &amp; Save as Note</string>
+
+    <!-- Toasts & Service status -->
+    <string name="toast_key_saved">AI key saved</string>
+    <string name="toast_ticket_saved">Auth credential saved</string>
+    <string name="toast_companion_ok">Auto-wake enabled! Glasses will connect automatically when powered on.</string>
+    <string name="toast_companion_partial">Registered, but failed to start auto-wake observer.</string>
+    <string name="toast_companion_cancel">Auto-wake setup canceled.</string>
+    <string name="toast_pick_glasses_first">Please select your glasses above first.</string>
+    <string name="toast_companion_already_on">Auto-wake is already enabled.</string>
+    <string name="toast_companion_already_fail">Already registered, failed to start observer.</string>
+    <string name="selftest_pass">All checks passed!\n\n</string>
+    <string name="selftest_fail">Some checks need attention\n\n</string>
+
+    <string name="svc_idle_wait">Auto-connects when your glasses turn on</string>
+    <string name="svc_auth_waiting">Waiting to connect</string>
+    <string name="svc_ready">Ready · Press the glasses button to talk</string>
+    <string name="svc_ready_short">Ready</string>
+    <string name="svc_connecting_named">Connecting to %1$s...</string>
+    <string name="svc_preparing">Preparing glasses...</string>
+    <string name="svc_disconnected_idle">Disconnected · Saving battery</string>
+    <string name="svc_unlock_needed">Glasses unlock needed</string>
+    <string name="svc_unlock_hint">Open your stock glasses app once, swipe it closed, then return here</string>
+    <string name="svc_checking_unlock">Checking glasses unlock status...</string>
+    <string name="svc_listening">Listening · Say \"End conversation\" when done</string>
+    <string name="svc_speaking">AI is speaking...</string>
+    <string name="svc_translating">Live translating...</string>
+    <string name="svc_live_vision_starting">Starting live camera view...</string>
+    <string name="svc_live_vision_phone_mic">Live view active · Listening via phone mic</string>
+    <string name="svc_live_vision_streaming">Live view streaming</string>
+    <string name="svc_need_api_key">Add your Google AI key in Settings first</string>
+    <string name="svc_media_count_default">Check after connecting</string>
 </resources>

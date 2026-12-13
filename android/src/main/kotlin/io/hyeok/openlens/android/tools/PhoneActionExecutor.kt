@@ -25,16 +25,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.time.Instant
 
 /**
  * Executes phone-side actions requested by RealtimeProvider function calls
- * (navigation, local notes, calendar events, optional Home Assistant webhook).
+ * (navigation, local notes, calendar events, timers, alarms, media, flashlight, apps, calls/SMS).
  */
 class PhoneActionExecutor(
     private val context: Context,
@@ -51,7 +48,8 @@ class PhoneActionExecutor(
         "stop_live_vision",
         "take_photo",
         "keep_snapshot",
-        "start_video" -> onGlassesTool(name, args)
+        "start_video",
+        "end_conversation" -> onGlassesTool(name, args)
 
         "web_search" -> runWebSearch(
             query = (args["query"] ?: args["q"])?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -77,11 +75,6 @@ class PhoneActionExecutor(
             endIso = args["end"]?.jsonPrimitive?.contentOrNull,
             location = args["location"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             notes = args["notes"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        )
-
-        "trigger_ha_webhook" -> triggerHomeAssistant(
-            event = (args["name"] ?: args["event"])?.jsonPrimitive?.contentOrNull ?: "default",
-            payloadJson = args["payload"]?.toString() ?: "{}"
         )
 
         "set_timer" -> setTimer(
@@ -258,37 +251,6 @@ class PhoneActionExecutor(
             }
         }
     }
-
-    private suspend fun triggerHomeAssistant(event: String, payloadJson: String): JsonObject =
-        withContext(Dispatchers.IO) {
-            val url = prefs.haWebhookUrl.trim()
-            if (url.isEmpty()) {
-                return@withContext buildJsonObject {
-                    put("ok", JsonPrimitive(false))
-                    put("error", JsonPrimitive("Home Assistant 웹훅 URL이 설정되지 않았습니다."))
-                }
-            }
-            val body = """{"event":"$event","payload":$payloadJson}"""
-                .toRequestBody("application/json; charset=utf-8".toMediaType())
-            val reqBuilder = Request.Builder().url(url).post(body)
-            val token = prefs.haWebhookToken.trim()
-            if (token.isNotEmpty()) {
-                reqBuilder.header("Authorization", "Bearer $token")
-            }
-            runCatching {
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    buildJsonObject {
-                        put("ok", JsonPrimitive(resp.isSuccessful))
-                        put("status", JsonPrimitive(resp.code))
-                    }
-                }
-            }.getOrElse { e ->
-                buildJsonObject {
-                    put("ok", JsonPrimitive(false))
-                    put("error", JsonPrimitive(e.message ?: "HA 호출 실패"))
-                }
-            }
-        }
 
     private fun setTimer(seconds: Int, label: String): JsonObject {
         if (seconds <= 0) {

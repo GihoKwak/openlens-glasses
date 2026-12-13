@@ -16,6 +16,21 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("OPENLENS_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        val ksPass = System.getenv("OPENLENS_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        val kAlias = System.getenv("OPENLENS_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        val kPass = System.getenv("OPENLENS_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        if (ksPath != null && ksPass != null && kAlias != null && kPass != null && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -24,7 +39,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

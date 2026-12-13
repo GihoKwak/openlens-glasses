@@ -17,9 +17,14 @@ dependencyResolutionManagement {
 rootProject.name = "OpenLens"
 include(":core", ":android")
 
-// Optional local-only TicketProvider plugin module (configured via local.properties or env var)
+// Optional local-only TicketProvider plugin module (configured via local.properties or env var).
+// Pass `-PpublicRelease=true` to guarantee a clean public APK without any local plugin.
+val skipPrivateTicket = (
+    providers.gradleProperty("publicRelease").orNull
+        ?: providers.gradleProperty("openlens.publicRelease").orNull
+    ).equals("true", ignoreCase = true)
 val localPropsFile = file("local.properties")
-val privateTicketPath: String? = run {
+val privateTicketPath: String? = if (skipPrivateTicket) null else run {
     val fromProps = if (localPropsFile.exists()) {
         java.util.Properties().apply { localPropsFile.inputStream().use(::load) }
             .getProperty("openlens.privateTicketDir")

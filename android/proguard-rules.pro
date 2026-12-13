@@ -1,6 +1,6 @@
-# Keep kotlinx.serialization generated serializers
--keepattributes *Annotation*
--keep class * implements io.hyeok.openlens.core.auth.TicketProviderFactory { *; }, InnerClasses
+# Keep kotlinx.serialization generated serializers and ServiceLoader SPI
+-keepattributes *Annotation*, InnerClasses
+-keep class * implements io.hyeok.openlens.core.auth.TicketProviderFactory { *; }
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;

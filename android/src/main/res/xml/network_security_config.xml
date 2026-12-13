@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Force HTTPS/WSS for all external endpoints (Gemini API, web search). -->
+    <base-config cleartextTrafficPermitted="false" />
+
+    <!-- Allow local HTTP solely for on-device Wi-Fi Direct / SoftAP glasses file sync. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.49.49</domain>
+        <domain includeSubdomains="false">192.168.49.1</domain>
+        <domain includeSubdomains="false">192.168.0.1</domain>
+    </domain-config>
+</network-security-config>

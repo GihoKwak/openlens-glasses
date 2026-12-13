@@ -1,41 +1,134 @@
-# OpenLens
+<p align="center">
+  <img src="docs/banner.png" alt="OpenLens banner" width="100%" />
+</p>
 
-호환 듀얼칩 AI 스마트 글래스(BLE 제어 + Wi-Fi 카메라 아키텍처)를 위한 **무서버(BYOK) 오픈소스 컴패니언 앱**입니다.
+<p align="center">
+  <strong>English</strong> · <a href="README.ko.md">한국어</a>
+</p>
 
-사용자가 본인의 실시간 멀티모달 AI API 키를 직접 연결해, 폰을 주머니에서 꺼내지 않고 음성 대화·단발 스냅샷 시각 질의·온디맨드 연속 비전·실시간 동시통역·로컬 대화 기록을 사용할 수 있도록 설계했습니다.
+<h3 align="center">Talk to Gemini Live directly from your smart glasses — no vendor cloud, no subscription.</h3>
 
-> **비공식 프로젝트 고지:** 이 저장소는 독립 오픈소스 프로젝트이며 특정 스마트 글래스 제조사, 유통사 또는 AI 모델 제공사와 제휴·보증 관계가 없습니다. 모든 상표는 각 소유자에게 귀속됩니다.
+<p align="center">
+  OpenLens is a serverless (BYOK) open-source Android companion app for dual-chip BLE + Wi-Fi smart glasses.<br/>
+  Keep your phone in your pocket for voice AI, point-of-view photo Q&A, live 1fps vision, real-time translation, and phone controls.
+</p>
+
+<p align="center">
+  <a href="https://github.com/hyeok-yoo/openlens-glasses/releases"><img src="https://img.shields.io/github/v/release/hyeok-yoo/openlens-glasses?style=for-the-badge&color=007AFF" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Android-10%2B-34C759?style=for-the-badge&logo=android&logoColor=white" alt="Android 10+" />
+  <img src="https://img.shields.io/badge/Kotlin-Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin Compose" />
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=for-the-badge" alt="Apache-2.0" /></a>
+  <a href="https://github.com/hyeok-yoo/openlens-glasses/stargazers"><img src="https://img.shields.io/github/stars/hyeok-yoo/openlens-glasses?style=for-the-badge&color=F59E0B" alt="Stars" /></a>
+  <a href="https://github.com/sponsors/hyeok-yoo"><img src="https://img.shields.io/badge/Sponsor-hyeok--yoo-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor" /></a>
+</p>
+
+<p align="center">
+  <a href="#why-openlens">Why</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#privacy--api-data-notice">Privacy &amp; API Notice</a> ·
+  <a href="#faq">FAQ</a>
+</p>
 
 ---
 
-## 아키텍처 (Android 우선, iOS 전환 대비)
+## Why OpenLens
 
-```text
-openlens-glasses/
-├── docs/
-│   └── protocol.md          # 실측 기반 클린룸 BLE/미디어 프로토콜 명세
-├── core/                    # 순수 Kotlin (Android SDK 의존 0% — 추후 KMP/Swift 이식 대비)
-│   ├── protocol/            # 0xBC 프레이밍, CRC-16/MODBUS, 패킷 빌더·파서
-│   ├── auth/                # TicketProvider 인터페이스, 인증·시각 동기화 핸드셰이크
-│   ├── session/             # 버튼·호출어 상태 머신, 리맵 엔진
-│   └── realtime/            # RealtimeProvider 인터페이스, Live API WebSocket 클라이언트
-├── android/                 # Android 네이티브 서비스(Foreground Service, BLE, Opus, RTSP, UI)
-└── ios/                     # (예정) Swift 어댑터 + watchOS 리모컨
+Stock smart-glasses companion apps route your voice and photos through vendor cloud servers, lock you to fixed models, and rarely integrate with your phone's daily tools. OpenLens connects your glasses directly to **your own Gemini API key** on your phone.
+
+| | Stock Vendor App | OpenLens (BYOK) |
+|---|---|---|
+| **Data path** | Glasses → Phone → Vendor cloud | Glasses → Phone → Your Gemini API directly |
+| **Voice AI** | Single-turn, slow round-trip | Real-time bidirectional `gemini-4-live` (barge-in supported) |
+| **Visual Q&A** | Manual capture & wait | Voice-triggered BLE snapshots + on-demand 1fps Wi-Fi Direct vision |
+| **Live Translation** | Separate mode / limited | `gemini-4-live-translate` streaming audio into open-ear speakers |
+| **Phone Controls** | None | Timers, alarms, navigation, flashlight, media, calls/SMS, notes |
+| **Conversation Log** | Vendor account required | 100% local SQLite on your phone, continue past chats anytime |
+
+> **Coexistence with your stock app:** OpenLens does not replace initial pairing, OTA firmware updates, or vendor authentication. On newer firmware with a power-on session gate, connect your stock glasses app once after powering on, swipe it closed from Recents, and use OpenLens for the rest of the session.
+
+---
+
+## Features
+
+- **Real-time Voice AI (`gemini-4-live`):** Full-duplex BLE Opus microphone stream with open-ear speaker echo suppression and A2DP stereo output (never drops to low-quality phone-call audio).
+- **Hands-Free Visual Q&A:** Ask *"What's in front of me?"* or double-press the AI temple button to capture a BLE snapshot (`960×720`) and attach it directly to the AI turn.
+- **On-Demand Live Vision (1fps HD):** Say *"Turn on live camera"* to open a silent Wi-Fi Direct P2P RTSP stream (`1600×1200`) while keeping your phone's internet active. *(Note: firmware locks the glasses mic during RTSP, so live video uses the phone microphone by default; a BLE snapshot-loop option keeps the glasses mic.)*
+- **Real-Time Translation (`gemini-4-live-translate`):** Switch to Translate mode to hear live speech translated directly into your open-ear speakers.
+- **Pocket Phone Controls:** Start navigation (Naver Map / Google Maps), set timers & alarms, toggle flashlight, control media, save notes, add calendar events, open apps, or draft calls/SMS by voice.
+- **Hands-Free End & Quiet Mode:** Say *"End conversation"* to close the session cleanly, or enable Quiet Mode for silent transcript-only answers in libraries or subways.
+- **Wi-Fi Direct Media Import:** Pull full-resolution photos, videos, and recordings from the glasses directly into your Android Gallery (`Pictures/OpenLens`, `Movies/OpenLens`).
+- **Zero-Idle Battery:** Uses Android `CompanionDeviceManager` so the foreground service runs only while the glasses are connected.
+- **1-Minute Guided Setup:** Built-in 3-step onboarding with one-tap Google AI Studio link, clipboard paste, and bottom-sheet pickers for voice and language.
+
+---
+
+## Quick Start
+
+1. **Install APK:** Download the latest release APK from [Releases](https://github.com/hyeok-yoo/openlens-glasses/releases) and install it on Android 10+.
+2. **Finish the 3-step setup inside OpenLens:**
+   - **Step 1:** Pair your glasses in Android Bluetooth settings, then pick them from the list.
+   - **Step 2:** Tap **Get Free API Key** (opens [Google AI Studio](https://aistudio.google.com/apikey)), copy your key, and tap **Paste**.
+   - **Step 3:** Review the 3 temple button / voice gestures and tap **Start**.
+3. **If your glasses have a newer firmware session gate:**
+   - After turning the glasses on, open your stock glasses app until it shows **Connected**.
+   - Swipe the stock app closed from Android Recents (keeps the glasses powered on and prevents button conflicts).
+   - Open OpenLens — it automatically detects the open session and is ready until you power the glasses off.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    G["Smart Glasses<br/>(BLE Opus + Camera)"] <-->|"BLE GATT &<br/>Wi-Fi Direct P2P"| A["OpenLens Android<br/>(:core + Foreground Service)"]
+    A <-->|"WSS (Your API Key)"| L["Google Gemini Live API<br/>(gemini-4-live / translate)"]
+    A --> D["Local SQLite &<br/>Android Gallery"]
 ```
 
-- **데이터 경로:** 음성·이미지·대화 기록은 벤더 서버를 거치지 않고 사용자 기기와 사용자가 지정한 AI API(BYOK) 사이에서만 직접 통신합니다.
-- **인증 추상화:** 펌웨어 BLE 인증이 필요한 기기는 `TicketProvider` 인터페이스를 통해 사용자가 보유한 티켓 또는 공식 SDK 제공자를 주입합니다.
+- **Clean architecture (`:core` + `:android`):** Protocol framing (`0xBC` + CRC-16/MODBUS), state machine, and Live WebSocket client live in `:core` with zero Android SDK dependencies. See [docs/protocol.md](docs/protocol.md).
+- **Zero vendor binaries:** Built cleanly without proprietary `.aar` or `.so` blobs; decodes standard RFC 6716 BLE Opus audio with Android's built-in `MediaCodec`.
+- **Official partner SPI:** Includes a clean `TicketProvider` / `TicketProviderFactory` interface for devices or future official partner SDK integrations without embedding any vendor endpoints in the open-source codebase.
 
 ---
 
-## 안전 및 법적 책임 고지
+## Privacy & API Data Notice
 
-- **촬영 LED 유지:** 본 프로젝트는 기기의 촬영 표시 LED를 끄거나 우회하는 기능을 제공하지 않습니다.
-- **촬영·녹음 책임:** 타인의 동의 없는 촬영, 대화 당사자가 아닌 제3자 간 대화 녹음(통신비밀보호법 등 관련 법령 위반)에 대한 책임은 전적으로 사용자에게 있습니다.
-- **외부 AI 전송:** 시각 질의·음성 대화 시 촬영된 스냅샷과 음성이 사용자가 설정한 외부 AI API로 전송됩니다.
+OpenLens has **no backend server** — your API key is encrypted locally in Android Keystore (AES-256-GCM), and conversation logs stay on your device. However, audio and images during AI sessions are sent directly from your phone to **Google's Gemini API** under the terms of the key you provide:
+
+- **Google Gemini API Free Tier:** Zero Data Retention (ZDR) does **not** apply. Under Google's Free Tier terms (outside EEA/UK/Switzerland), prompts, audio, and images **may be used by Google to improve and train models** and may be reviewed by human reviewers. Do not capture or speak sensitive personal or confidential information on the free tier.
+- **Paid Tier (Billing linked / Tier 1+):** Under Google's Paid Services terms, inputs and outputs are **not used to train Google models** (short-term abuse/safety logging still applies). Full Zero Data Retention (ZDR) requires a Google Cloud project with explicit ZDR approval.
+- **Camera LED & Recording Law:** OpenLens never disables or bypasses the glasses' recording indicator LED. Users are solely responsible for complying with local privacy, photography, and wiretapping laws (e.g., never recording third-party conversations you are not part of).
 
 ---
 
-## 라이선스
+## FAQ
 
-Apache License 2.0 ([LICENSE](LICENSE))
+**Does OpenLens work without installing the stock app?**
+On older firmware without a BLE session gate, yes. On newer firmware that enforces a power-on session gate, you need the stock app once per power cycle to unlock the glasses (or an official partner credential via `TicketProvider`).
+
+**Why does Live Vision use my phone's microphone?**
+The glasses firmware refuses BLE microphone capture while Wi-Fi RTSP video is streaming (`busy=20`), and its RTSP audio track sends zero packets. OpenLens keeps high-quality A2DP audio on the glasses speakers while capturing your voice via the phone microphone. If you prefer keeping the glasses mic, enable *"Prefer glasses mic during live vision"* in Advanced Settings to switch to a BLE snapshot loop.
+
+**Why did web search work on a free API key?**
+When native Live Google Search is refused on free-tier keys (`1011`), OpenLens automatically falls back to a `web_search` tool bridge using your same key via REST search grounding.
+
+---
+
+## Support
+
+If OpenLens made your smart glasses genuinely useful, leaving a **Star** on this repository helps others find it.
+
+- Support ongoing open-source work: [GitHub Sponsors](https://github.com/sponsors/hyeok-yoo)
+- Found a bug or have a feature idea? Open an [Issue](https://github.com/hyeok-yoo/openlens-glasses/issues).
+
+---
+
+<p align="center">
+  Made by <strong>Hyeok Yoo (나아가자)</strong> · Apache License 2.0<br/>
+  <sub>Independent open-source project. Not affiliated with, endorsed by, or sponsored by any smart glasses manufacturer, distributor, or AI provider. All trademarks belong to their respective owners.</sub>
+</p>
