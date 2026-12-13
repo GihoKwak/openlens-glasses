@@ -26,7 +26,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run core unit tests
-        run: ./gradlew :core:test -PpublicRelease=true --console=plain
+        run: chmod +x gradlew && ./gradlew :core:test -PpublicRelease=true --console=plain
 
       - name: Decode release keystore (if configured)
         shell: bash
