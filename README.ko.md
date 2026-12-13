@@ -6,11 +6,13 @@
   <a href="README.md">English</a> · <strong>한국어</strong>
 </p>
 
-<h3 align="center">스마트 안경에 내 Gemini Live를 바로 연결해 보세요 — 중간 서버 없이, 구독료 없이.</h3>
+<h1 align="center">OpenLens — HeyCyan 연동 AI 스마트 안경용 Gemini Live 앱</h1>
+
+<h3 align="center">HeyCyan 앱으로 연동되는 스마트 안경에 내 Gemini Live를 바로 물려 보세요 — 중간 서버 없이, 구독료 없이.</h3>
 
 <p align="center">
-  OpenLens는 BLE 제어 + Wi-Fi 카메라 구조의 듀얼칩 AI 스마트 안경을 위한 무서버(BYOK) 오픈소스 안드로이드 앱입니다.<br/>
-  폰을 주머니에 넣은 채 실시간 음성 대화, 눈앞 보고 묻기, 1fps 실시간 화면, 동시통역, 폰 제어까지 바로 쓸 수 있습니다.
+  <strong>OpenLens</strong>는 <strong>HeyCyan 연동 AI 스마트 안경</strong>(BLE 제어 + Wi-Fi 카메라 듀얼칩 구조)을 위한 무서버(BYOK) 오픈소스 안드로이드 앱입니다.<br/>
+  폰을 주머니에 넣은 채 실시간 음성 대화, 눈앞 보고 묻기, 1fps 실시간 화면, 동시통역, 폰 제어까지 바로 쓸 수 있습니다. (제작: <strong>나아가자 · Hyeok Yoo</strong>)
 </p>
 
 <p align="center">

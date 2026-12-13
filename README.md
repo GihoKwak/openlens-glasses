@@ -6,10 +6,12 @@
   <strong>English</strong> · <a href="README.ko.md">한국어</a>
 </p>
 
-<h3 align="center">Talk to Gemini Live directly from your smart glasses — no vendor cloud, no subscription.</h3>
+<h1 align="center">OpenLens — Gemini Live for HeyCyan-Compatible AI Smart Glasses</h1>
+
+<h3 align="center">Talk to Gemini Live directly from your HeyCyan-compatible smart glasses — no vendor cloud, no subscription.</h3>
 
 <p align="center">
-  OpenLens is a serverless (BYOK) open-source Android companion app for dual-chip BLE + Wi-Fi smart glasses.<br/>
+  <strong>OpenLens</strong> is a serverless (BYOK) open-source Android companion app built for <strong>HeyCyan-compatible dual-chip BLE + Wi-Fi AI smart glasses</strong>.<br/>
   Keep your phone in your pocket for voice AI, point-of-view photo Q&A, live 1fps vision, real-time translation, and phone controls.
 </p>
 

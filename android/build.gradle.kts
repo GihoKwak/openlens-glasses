@@ -1,8 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use(::load)
+}
+
+fun signingProp(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "io.hyeok.openlens"
@@ -17,10 +28,10 @@ android {
     }
 
     signingConfigs {
-        val ksPath = System.getenv("OPENLENS_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-        val ksPass = System.getenv("OPENLENS_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
-        val kAlias = System.getenv("OPENLENS_KEY_ALIAS")?.takeIf { it.isNotBlank() }
-        val kPass = System.getenv("OPENLENS_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        val ksPath = signingProp("OPENLENS_KEYSTORE_PATH", "openlens.keystorePath")
+        val ksPass = signingProp("OPENLENS_KEYSTORE_PASSWORD", "openlens.keystorePassword")
+        val kAlias = signingProp("OPENLENS_KEY_ALIAS", "openlens.keyAlias")
+        val kPass = signingProp("OPENLENS_KEY_PASSWORD", "openlens.keyPassword")
         if (ksPath != null && ksPass != null && kAlias != null && kPass != null && file(ksPath).exists()) {
             create("release") {
                 storeFile = file(ksPath)
@@ -32,6 +43,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Use the same release signing key locally when configured so Debug, personal,
+            // and GitHub Release APKs can be installed over each other without wiping app data.
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
