@@ -20,7 +20,8 @@ import kotlinx.serialization.json.putJsonObject
 object LiveWebSocketProtocol {
     const val ENDPOINT =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    const val LIVE_MODEL = "models/gemini-4-live"
+    const val LIVE_MODEL = "models/gemini-live-1"
+    const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
     const val TRANSLATE_MODEL = "models/gemini-4-live-translate"
     const val AUDIO_MIME = "audio/pcm;rate=16000"
     const val JPEG_MIME = "image/jpeg"
@@ -207,6 +208,12 @@ object LiveWebSocketProtocol {
         return if (id.startsWith("models/")) id else "models/$id"
     }
 
+    fun isLive1Model(modelId: String?): Boolean =
+        modelId?.removePrefix("models/")?.equals("gemini-live-1", ignoreCase = true) == true
+
+    fun isFourLiveModel(modelId: String?): Boolean =
+        modelId?.removePrefix("models/")?.equals("gemini-4-live", ignoreCase = true) == true
+
     /** Standard mode: audio + voice + LOW thinking + transcripts + tools. Translate mode: translationConfig, no tools. */
     fun setupJson(config: RealtimeConfig): JsonObject = buildJsonObject {
         putJsonObject("setup") {
@@ -252,6 +259,11 @@ object LiveWebSocketProtocol {
             }
             putJsonObject("inputAudioTranscription") {}
             putJsonObject("outputAudioTranscription") {}
+            if (!config.translateMode && config.enableContextCompression) {
+                putJsonObject("contextWindowCompression") {
+                    putJsonObject("slidingWindow") {}
+                }
+            }
             if (!config.translateMode && config.enableTools) {
                 putJsonArray("tools") {
                     if (config.enableGoogleSearch) addJsonObject { putJsonObject("googleSearch") {} }

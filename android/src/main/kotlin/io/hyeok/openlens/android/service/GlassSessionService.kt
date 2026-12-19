@@ -61,10 +61,14 @@ import io.hyeok.openlens.core.protocol.GlassesEvent
 import io.hyeok.openlens.core.protocol.GlassesEvents
 import io.hyeok.openlens.core.protocol.SnapshotAssembler
 import io.hyeok.openlens.core.protocol.VoiceState
+import io.hyeok.openlens.core.realtime.LiveWebSocketProtocol
 import io.hyeok.openlens.core.realtime.OkHttpLiveProvider
 import io.hyeok.openlens.core.realtime.RealtimeConfig
 import io.hyeok.openlens.core.realtime.RealtimeEvent
 import io.hyeok.openlens.core.realtime.ToolResponse
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import io.hyeok.openlens.core.session.ButtonRemapConfig
 import io.hyeok.openlens.core.session.Cues
 import io.hyeok.openlens.core.session.RemapAction
@@ -197,6 +201,8 @@ class GlassSessionService : Service() {
     @Volatile private var firstLiveVisionFramePending: Boolean = false
     @Volatile private var rtspRetryCount: Int = 0
     @Volatile private var lastInteractionStatus: String = ""
+    /** True when a filler `TurnComplete` arrived while `interactionStatus` was still `IN_PROGRESS`. */
+    @Volatile private var deferredTurnCompleteWhileInProgress: Boolean = false
     /** True while the RTSP stream's own audio track is the session microphone. */
     @Volatile private var rtspMicActive: Boolean = false
     @Volatile private var debugOpusFrames: Long = 0
@@ -1814,6 +1820,8 @@ class GlassSessionService : Service() {
                     RealtimeEvent.Interrupted -> {
                         Log.i(TAG, "Live interrupted (speaker audible=${pcmPlayer.isAudible()})")
                         modelSpeakingActive = false
+                        lastInteractionStatus = ""
+                        deferredTurnCompleteWhileInProgress = false
                         echoMuteUntilMs = System.currentTimeMillis() + 300L
                         drainPlaybackQueue()
                         pcmPlayer.interrupt()
@@ -1821,14 +1829,25 @@ class GlassSessionService : Service() {
                     }
 
                     RealtimeEvent.TurnComplete -> {
-                        Log.i(TAG, "Live turn complete")
+                        Log.i(TAG, "Live turn complete (interactionStatus=$lastInteractionStatus)")
                         modelSpeakingActive = false
                         echoMuteUntilMs = maxOf(
                             System.currentTimeMillis() + 750L,
                             pcmPlayer.audibleUntilMs + 750L,
                         )
-                        flushTurnToTimeline()
-                        dispatchTrigger(TriggerInput.ModelTurnComplete)
+                        if (lastInteractionStatus == "IN_PROGRESS") {
+                            // With thinking enabled (e.g. LOW), the model emits TurnComplete after
+                            // a brief spoken filler ("잠시만요") while background reasoning / tool
+                            // execution is still underway. Hold timeline flush & silence timeout
+                            // until `interactionStatus` returns to `IDLE`.
+                            deferredTurnCompleteWhileInProgress = true
+                            silenceTimerJob?.cancel()
+                            Log.i(TAG, "Deferring turn finalization while interactionStatus is IN_PROGRESS")
+                        } else {
+                            deferredTurnCompleteWhileInProgress = false
+                            flushTurnToTimeline()
+                            dispatchTrigger(TriggerInput.ModelTurnComplete)
+                        }
                         scope.launch {
                             while (pcmPlayer.isAudible(tailMs = 250L)) {
                                 delay(150L)
@@ -1841,6 +1860,13 @@ class GlassSessionService : Service() {
                         if (ev.status != lastInteractionStatus) {
                             lastInteractionStatus = ev.status
                             Log.i(TAG, "Live interactionStatus: ${ev.status}")
+                            if (ev.status == "IN_PROGRESS") {
+                                silenceTimerJob?.cancel()
+                            } else if (ev.status == "IDLE" && deferredTurnCompleteWhileInProgress) {
+                                deferredTurnCompleteWhileInProgress = false
+                                flushTurnToTimeline()
+                                dispatchTrigger(TriggerInput.ModelTurnComplete)
+                            }
                         }
                     }
 
@@ -2123,6 +2149,8 @@ class GlassSessionService : Service() {
 
         modelSpeakingActive = false
         echoMuteUntilMs = 0L
+        lastInteractionStatus = ""
+        deferredTurnCompleteWhileInProgress = false
         if (currentSessionId.isBlank()) {
             currentSessionId = "sess_${System.currentTimeMillis()}"
             sessionTurns.clear()
@@ -2163,18 +2191,31 @@ class GlassSessionService : Service() {
                 append(history)
             }
         }
-        val config = RealtimeConfig(
-            apiKey = apiKey,
-            modelId = if (translateMode) prefs.translateModelId else prefs.liveModelId,
-            systemInstruction = baseInstruction,
-            voiceName = prefs.voiceName,
-            translateMode = translateMode,
-            translateTargetLang = prefs.translateTargetLang,
-            enableTools = !translateMode,
-            quietMode = prefs.quietMode,
-            enableGoogleSearch = prefs.liveGoogleSearch,
-            proactiveVideo = prefs.liveProactiveVideo,
-            startOfSpeechSensitivity = START_SENSITIVITY,
+        val nowMs = System.currentTimeMillis()
+        val configuredModelId = if (translateMode) prefs.translateModelId else prefs.liveModelId
+        val skipExhaustedLive1 = !translateMode &&
+            LiveWebSocketProtocol.isLive1Model(configuredModelId) &&
+            nowMs < prefs.live1ExhaustedUntilMs
+        val initialModelId = if (skipExhaustedLive1) {
+            LiveWebSocketProtocol.FALLBACK_LIVE_MODEL
+        } else {
+            configuredModelId
+        }
+        val config = applyThinkingPolicy(
+            RealtimeConfig(
+                apiKey = apiKey,
+                modelId = initialModelId,
+                systemInstruction = baseInstruction,
+                voiceName = prefs.voiceName,
+                translateMode = translateMode,
+                translateTargetLang = prefs.translateTargetLang,
+                enableTools = !translateMode,
+                quietMode = prefs.quietMode,
+                enableGoogleSearch = prefs.liveGoogleSearch,
+                proactiveVideo = prefs.liveProactiveVideo,
+                startOfSpeechSensitivity = START_SENSITIVITY,
+                enableContextCompression = !translateMode,
+            )
         )
 
         SessionStateHolder.update {
@@ -2189,30 +2230,41 @@ class GlassSessionService : Service() {
         liveConnectJob?.cancel()
         val myGen = ++liveSessionGen
         liveConnectJob = scope.launch {
-            var searchFallbackNotice: String? = null
-            Log.i(TAG, "Live connecting: model=${config.modelId} translate=$translateMode search=${config.enableGoogleSearch} gen=$myGen")
+            var connectNotice: String? = if (skipExhaustedLive1) {
+                "Live 1 일일 한도 도달 · 4 Live로 연결됨 · 말씀하세요"
+            } else {
+                null
+            }
+            Log.i(
+                TAG,
+                "Live connecting: model=${config.modelId} translate=$translateMode search=${config.enableGoogleSearch} " +
+                    "thinking=${config.thinkingLevel ?: "MINIMAL"} gen=$myGen"
+            )
             runCatching {
                 try {
-                    liveProvider.connect(config)
+                    val usedSearchBridge = connectSingleModelWithFallbacks(config)
+                    if (usedSearchBridge && connectNotice == null) {
+                        connectNotice = "무료 Google 검색(web_search) 브리지로 연결됨 · 말씀하세요"
+                    }
                 } catch (e: java.io.IOException) {
-                    // Free-tier projects get "1011 ... exceeded your current quota" for native
-                    // `googleSearch` on gemini-4-live. Automatically bridge search through our
-                    // free-tier `web_search` tool (gemini-2.5-flash-lite Google Search grounding).
-                    if (!config.enableTools || !config.enableGoogleSearch || !isQuotaError(e)) throw e
-                    Log.w(TAG, "Native googleSearch refused (1011); retrying with free web_search tool bridge")
-                    val bridgeInstruction = "${config.systemInstruction.orEmpty()}\n${SystemPromptBuilder.WEB_SEARCH_TOOL_INSTRUCTION}".trim()
-                    liveProvider.connect(
-                        config.copy(
-                            enableGoogleSearch = false,
-                            enableWebSearchTool = true,
-                            systemInstruction = bridgeInstruction,
-                        )
+                    // Free-tier `gemini-live-1` has a 20 RPD cap; when exhausted it rejects with
+                    // 1011 / RESOURCE_EXHAUSTED even after dropping native googleSearch. Cache the
+                    // cooldown until next Pacific Time midnight and seamlessly fall back to 4 Live.
+                    if (translateMode || !LiveWebSocketProtocol.isLive1Model(config.modelId) || !isQuotaError(e)) {
+                        throw e
+                    }
+                    val cooldownUntil = nextPacificMidnightUtcMs(System.currentTimeMillis())
+                    prefs.live1ExhaustedUntilMs = cooldownUntil
+                    Log.w(TAG, "gemini-live-1 quota exhausted; falling back to gemini-4-live until $cooldownUntil")
+                    val fallbackConfig = applyThinkingPolicy(
+                        config.copy(modelId = LiveWebSocketProtocol.FALLBACK_LIVE_MODEL)
                     )
-                    searchFallbackNotice = "무료 Google 검색(web_search) 브리지로 연결됨 · 말씀하세요"
+                    connectSingleModelWithFallbacks(fallbackConfig)
+                    connectNotice = "Live 1 일일 한도 도달 · 4 Live로 자동 전환됨 · 말씀하세요"
                 }
                 if (myGen != liveSessionGen) return@runCatching
                 Log.i(TAG, "Live setup complete (gen=$myGen)")
-                searchFallbackNotice?.let { notice ->
+                connectNotice?.let { notice ->
                     SessionStateHolder.update { it.copy(statusLine = notice) }
                     ensureForeground(notice)
                 }
@@ -2229,6 +2281,71 @@ class GlassSessionService : Service() {
                 }
             }
         }
+    }
+
+    /**
+     * Applies user's thinking preference safely per model:
+     * - `gemini-live-1` (and custom models): honors `prefs.liveThinkingLevel` (default `LOW`) and
+     *   pairs it with `functionBehavior = "NON_BLOCKING"` as required by the Live API.
+     * - `gemini-4-live` and translate sessions: always omits thinking (`MINIMAL`) because free-tier
+     *   `gemini-4-live` stalled tool calls under `LOW`.
+     */
+    private fun applyThinkingPolicy(config: RealtimeConfig): RealtimeConfig {
+        if (config.translateMode || LiveWebSocketProtocol.isFourLiveModel(config.modelId)) {
+            return config.copy(thinkingLevel = null, functionBehavior = null)
+        }
+        val level = prefs.liveThinkingLevel.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() && it != "MINIMAL" }
+        return if (level != null) {
+            config.copy(thinkingLevel = level, functionBehavior = "NON_BLOCKING")
+        } else {
+            config.copy(thinkingLevel = null, functionBehavior = null)
+        }
+    }
+
+    /**
+     * Connects to a single model with per-model compatibility fallbacks:
+     * 1) If setup is rejected with 1007 while `contextWindowCompression` is enabled, retry without it.
+     * 2) If native `googleSearch` triggers a free-tier quota error (1011), retry with our free
+     *    `web_search` function bridge. Returns `true` if the search bridge was used.
+     */
+    private suspend fun connectSingleModelWithFallbacks(initial: RealtimeConfig): Boolean {
+        var current = initial
+        var usedSearchBridge = false
+        while (true) {
+            try {
+                liveProvider.connect(current)
+                return usedSearchBridge
+            } catch (e: java.io.IOException) {
+                val msg = e.message.orEmpty()
+                if (current.enableContextCompression && "1007" in msg) {
+                    Log.w(TAG, "Live setup rejected (1007) with contextWindowCompression; retrying without compression")
+                    current = current.copy(enableContextCompression = false)
+                    continue
+                }
+                if (current.enableTools && current.enableGoogleSearch && isQuotaError(e)) {
+                    Log.w(TAG, "Native googleSearch refused (1011) on ${current.modelId}; retrying with free web_search tool bridge")
+                    val bridgeInstruction = "${current.systemInstruction.orEmpty()}\n${SystemPromptBuilder.WEB_SEARCH_TOOL_INSTRUCTION}".trim()
+                    current = current.copy(
+                        enableGoogleSearch = false,
+                        enableWebSearchTool = true,
+                        systemInstruction = bridgeInstruction,
+                    )
+                    usedSearchBridge = true
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    private fun nextPacificMidnightUtcMs(nowMs: Long): Long {
+        val pacific = ZoneId.of("America/Los_Angeles")
+        return ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), pacific)
+            .toLocalDate()
+            .plusDays(1)
+            .atStartOfDay(pacific)
+            .toInstant()
+            .toEpochMilli()
     }
 
     private fun isQuotaError(e: Throwable): Boolean {
@@ -2250,6 +2367,8 @@ class GlassSessionService : Service() {
 
     private fun stopRealtimeInternal(sendBleEnd: Boolean) {
         liveSessionGen++
+        lastInteractionStatus = ""
+        deferredTurnCompleteWhileInProgress = false
         heartbeatJob?.cancel()
         heartbeatJob = null
         micUpgradeWatchdogJob?.cancel()
@@ -3056,7 +3175,7 @@ class GlassSessionService : Service() {
         silenceTimerJob?.cancel()
         silenceTimerJob = scope.launch {
             delay(SILENCE_TIMEOUT_MS)
-            if (sessionState == SessionState.Listening) {
+            if (sessionState == SessionState.Listening && lastInteractionStatus != "IN_PROGRESS") {
                 dispatchTrigger(TriggerInput.SilenceTimeout)
             }
         }
@@ -3270,13 +3389,20 @@ class GlassSessionService : Service() {
 
     private fun createNotificationChannel() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
+        // Retire the older IMPORTANCE_LOW channel so existing installs switch to the minimal channel
+        // (Android ignores programmatic importance downgrades on an already-created channel).
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         val ch = NotificationChannel(
             CHANNEL_ID,
-            "OpenLens 안경 연결",
-            NotificationManager.IMPORTANCE_LOW
+            "OpenLens 안경 연결 (최소화)",
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
-            description = "안경이 연결되어 있는 동안만 표시됩니다."
+            description = "안경이 연결된 동안 백그라운드 동작을 유지합니다. 이 알림을 꺼도 자동 연결과 AI 대화는 정상 작동합니다."
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
+            lockscreenVisibility = Notification.VISIBILITY_SECRET
         }
         nm.createNotificationChannel(ch)
     }
@@ -3312,6 +3438,10 @@ class GlassSessionService : Service() {
             .setContentText(contentText)
             .setOngoing(true)
             .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
             .setContentIntent(pi)
             .build()
 
@@ -3348,7 +3478,8 @@ class GlassSessionService : Service() {
 
     companion object {
         private const val TAG = "GlassSessionService"
-        private const val CHANNEL_ID = "openlens_session"
+        private const val LEGACY_CHANNEL_ID = "openlens_session"
+        const val CHANNEL_ID = "openlens_session_silent"
         private const val NOTIF_ID = 1001
         private const val SILENCE_TIMEOUT_MS = 60_000L
         /** How long a double-press `CAPTURE_SNAPSHOT_AND_ASK` photo is reused if Gemini calls `capture_snapshot`. */

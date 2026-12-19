@@ -231,8 +231,16 @@
     <string name="settings_wakeword_sub">Start talking hands-free without pressing a button</string>
     <string name="settings_buttons">Customize Glasses Buttons</string>
     <string name="settings_buttons_sub">Change rear button 1x &amp; 2x actions</string>
+    <string name="settings_hide_notif">Hide Persistent Notification</string>
+    <string name="settings_hide_notif_sub">Auto-wake &amp; background AI still work even with notifications turned off</string>
+    <string name="settings_hide_notif_hidden">Hidden</string>
+    <string name="settings_hide_notif_visible">Turn Off</string>
 
     <string name="settings_sec_more">Help &amp; More</string>
+    <string name="settings_check_update">Check for App Updates</string>
+    <string name="settings_check_update_sub">Current v%1$s · Download &amp; install directly from GitHub Releases</string>
+    <string name="settings_check_update_checking">Checking...</string>
+    <string name="settings_check_update_btn">Check</string>
     <string name="settings_replay_guide">View 1-Minute Setup Guide Again</string>
     <string name="settings_replay_guide_sub">Glasses pairing · Free AI key · Button tips</string>
     <string name="settings_github">GitHub Project · Star</string>
@@ -260,6 +268,12 @@
     <string name="adv_selftest_btn_running">Testing</string>
     <string name="adv_search">Web Search in Conversations</string>
     <string name="adv_search_sub">Look up live weather, news, and prices via Google</string>
+    <string name="adv_thinking">AI Thinking Level</string>
+    <string name="adv_thinking_sub">Thinks briefly on harder questions · Auto-off on 4 Live fallback</string>
+    <string name="adv_thinking_low">Low (LOW)</string>
+    <string name="adv_thinking_off">Off (MINIMAL)</string>
+    <string name="adv_auto_update">Auto-Check Updates on Launch</string>
+    <string name="adv_auto_update_sub">Show a popup when a newer GitHub Release is available</string>
     <string name="adv_proactive">Proactive Camera Responses</string>
     <string name="adv_proactive_sub">Allow AI to speak first when the camera scene changes</string>
     <string name="adv_echo">Open-Ear Echo Suppression</string>
@@ -355,4 +369,20 @@
     <string name="svc_live_vision_streaming">Live view streaming</string>
     <string name="svc_need_api_key">Add your Google AI key in Settings first</string>
     <string name="svc_media_count_default">Check after connecting</string>
+
+    <!-- In-app updater -->
+    <string name="action_later">Later</string>
+    <string name="update_dialog_title">Update Available (%1$s)</string>
+    <string name="update_personal_build_warn">You are running a personal build (auto-ticket module included). Installing the public GitHub APK will remove the private module.</string>
+    <string name="update_download_install">Download &amp; Install</string>
+    <string name="update_downloading">Downloading...</string>
+    <string name="update_downloading_progress">Downloading %1$d%% (%2$s / %3$s)</string>
+    <string name="update_need_install_perm">Allow \"Install unknown apps\" for OpenLens to install updates directly. Returning here resumes installation.</string>
+    <string name="update_allow_install">Allow Install</string>
+    <string name="update_error_fmt">Update error: %1$s</string>
+    <string name="update_retry">Retry</string>
+    <string name="update_open_github">Open GitHub</string>
+    <string name="update_skip_version">Skip Version</string>
+    <string name="toast_update_latest">You are on the latest version (v%1$s)</string>
+    <string name="toast_update_failed">Update check failed: %1$s</string>
 </resources>

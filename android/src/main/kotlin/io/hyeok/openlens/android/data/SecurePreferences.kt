@@ -84,6 +84,32 @@ class SecurePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_LIVE_GOOGLE_SEARCH, true)
         set(value) = prefs.edit().putBoolean(KEY_LIVE_GOOGLE_SEARCH, value).apply()
 
+    /**
+     * `thinkingConfig.thinkingLevel` for Live 1 sessions: `"LOW"` (default) or `""` (off / MINIMAL).
+     * Automatically dropped to `null` (MINIMAL) on `gemini-4-live` fallbacks where LOW stalled tools.
+     */
+    var liveThinkingLevel: String
+        get() = prefs.getString(KEY_LIVE_THINKING_LEVEL, DEFAULT_THINKING_LEVEL) ?: DEFAULT_THINKING_LEVEL
+        set(value) = prefs.edit().putString(KEY_LIVE_THINKING_LEVEL, value).apply()
+
+    /**
+     * Epoch millis (next Pacific Time midnight) until which `gemini-live-1` is treated as RPD-exhausted
+     * and sessions jump straight to `gemini-4-live` without paying a failed handshake round-trip.
+     */
+    var live1ExhaustedUntilMs: Long
+        get() = prefs.getLong(KEY_LIVE1_EXHAUSTED_UNTIL, 0L)
+        set(value) = prefs.edit().putLong(KEY_LIVE1_EXHAUSTED_UNTIL, value).apply()
+
+    /** Check GitHub Releases automatically on app launch for newer APK versions. */
+    var autoCheckUpdates: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, value).apply()
+
+    /** Release tag the user chose to skip (e.g. "v0.2.0"); manual update check still shows it. */
+    var skippedUpdateTag: String
+        get() = prefs.getString(KEY_SKIPPED_UPDATE_TAG, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SKIPPED_UPDATE_TAG, value).apply()
+
     /** Sends proactivity {proactiveAudio, proactiveVideo} on gemini-4-live sessions. */
     var liveProactiveVideo: Boolean
         get() = prefs.getBoolean(KEY_LIVE_PROACTIVE_VIDEO, true)
@@ -216,8 +242,9 @@ class SecurePreferences(context: Context) {
         private const val KEY_ALIAS = "openlens_master_aes256"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
-        const val DEFAULT_LIVE_MODEL = "gemini-4-live"
+        const val DEFAULT_LIVE_MODEL = "gemini-live-1"
         const val DEFAULT_TRANSLATE_MODEL = "gemini-4-live-translate"
+        const val DEFAULT_THINKING_LEVEL = "LOW"
         const val DEFAULT_GLASSES_BIND_ID = "openlens0000000001"
 
         fun defaultTranslateLang(): String =
@@ -228,6 +255,10 @@ class SecurePreferences(context: Context) {
         private const val KEY_AUTO_TICKET_CACHE = "sec_auto_ticket_cache"
         private const val KEY_DEVICE_MAC = "device_mac"
         private const val KEY_LIVE_GOOGLE_SEARCH = "live_google_search"
+        private const val KEY_LIVE_THINKING_LEVEL = "live_thinking_level"
+        private const val KEY_LIVE1_EXHAUSTED_UNTIL = "live1_exhausted_until"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_SKIPPED_UPDATE_TAG = "skipped_update_tag"
         private const val KEY_LIVE_PROACTIVE_VIDEO = "live_proactive_video"
         private const val KEY_ECHO_SUPPRESSION = "echo_suppression"
         private const val KEY_LIVE_VISION_GLASSES_MIC = "live_vision_glasses_mic"

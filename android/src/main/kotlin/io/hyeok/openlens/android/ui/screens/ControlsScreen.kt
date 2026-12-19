@@ -88,12 +88,16 @@ data class ControlsUiState(
     val remapWakeWord: String = "START_VOICE_LIVE",
     val authStatusText: String = "",
     val liveGoogleSearch: Boolean = true,
+    val liveThinkingLevel: String = SecurePreferences.DEFAULT_THINKING_LEVEL,
     val liveProactiveVideo: Boolean = true,
     val echoSuppressionEnabled: Boolean = true,
     val liveVisionGlassesMic: Boolean = false,
     val answerDetail: String = "normal",
     val speechPace: String = "fast",
     val snapshotRetentionDays: Int = 7,
+    val persistentNotifHidden: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val updateChecking: Boolean = false,
     val apiTestRunning: Boolean = false,
     val apiTestReport: String? = null,
 )
@@ -166,12 +170,16 @@ fun ControlsScreen(
     onRunApiTest: () -> Unit = {},
     onDismissApiTest: () -> Unit = {},
     onToggleGoogleSearch: (Boolean) -> Unit = {},
+    onToggleThinkingLevel: () -> Unit = {},
     onToggleProactiveVideo: (Boolean) -> Unit = {},
     onToggleEchoSuppression: (Boolean) -> Unit = {},
     onToggleLiveVisionGlassesMic: (Boolean) -> Unit = {},
     onCycleAnswerDetail: () -> Unit = {},
     onCycleSpeechPace: () -> Unit = {},
     onCycleSnapshotRetention: () -> Unit = {},
+    onOpenNotificationSettings: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onToggleAutoCheckUpdates: (Boolean) -> Unit = {},
 ) {
     val c = LocalOpenLensColors.current
     val context = LocalContext.current
@@ -258,6 +266,25 @@ fun ControlsScreen(
                         subtitle = stringResource(R.string.adv_search_sub),
                         checked = ui.liveGoogleSearch,
                         onCheckedChange = onToggleGoogleSearch,
+                    )
+                    IosDivider()
+                    IosActionRow(
+                        title = stringResource(R.string.adv_thinking),
+                        subtitle = stringResource(R.string.adv_thinking_sub),
+                        trailingValue = if (ui.liveThinkingLevel.equals("LOW", ignoreCase = true)) {
+                            stringResource(R.string.adv_thinking_low)
+                        } else {
+                            stringResource(R.string.adv_thinking_off)
+                        },
+                        trailingColor = c.tintBlue,
+                        onClick = onToggleThinkingLevel,
+                    )
+                    IosDivider()
+                    IosToggleRow(
+                        title = stringResource(R.string.adv_auto_update),
+                        subtitle = stringResource(R.string.adv_auto_update_sub),
+                        checked = ui.autoCheckUpdates,
+                        onCheckedChange = onToggleAutoCheckUpdates,
                     )
                     IosDivider()
                     IosToggleRow(
@@ -473,9 +500,40 @@ fun ControlsScreen(
                         showChevron = true,
                         onClick = { subPage = SettingsSubPage.BUTTONS },
                     )
+                    IosDivider(indentStart = true)
+                    IosActionRow(
+                        leadingIcon = OpenLensIcons.Shield,
+                        leadingTint = if (ui.persistentNotifHidden) c.tintGreen else c.tintOrange,
+                        leadingBackground = if (ui.persistentNotifHidden) c.tintGreenSoft else c.tintOrangeSoft,
+                        title = stringResource(R.string.settings_hide_notif),
+                        subtitle = stringResource(R.string.settings_hide_notif_sub),
+                        trailingValue = stringResource(
+                            if (ui.persistentNotifHidden) R.string.settings_hide_notif_hidden else R.string.settings_hide_notif_visible
+                        ),
+                        trailingColor = if (ui.persistentNotifHidden) c.tintGreen else c.tintBlue,
+                        showChevron = true,
+                        onClick = onOpenNotificationSettings,
+                    )
                 }
 
                 IosGroupedSection(header = stringResource(R.string.settings_sec_more)) {
+                    IosActionRow(
+                        leadingIcon = OpenLensIcons.Download,
+                        leadingTint = c.tintBlue,
+                        leadingBackground = c.tintBlueSoft,
+                        title = stringResource(R.string.settings_check_update),
+                        subtitle = if (ui.updateChecking) {
+                            stringResource(R.string.settings_check_update_checking)
+                        } else {
+                            stringResource(R.string.settings_check_update_sub, BuildConfig.VERSION_NAME)
+                        },
+                        trailingValue = stringResource(
+                            if (ui.updateChecking) R.string.settings_check_update_checking else R.string.settings_check_update_btn
+                        ),
+                        trailingColor = c.tintBlue,
+                        onClick = { if (!ui.updateChecking) onCheckForUpdates() },
+                    )
+                    IosDivider(indentStart = true)
                     IosActionRow(
                         leadingIcon = OpenLensIcons.Help,
                         leadingTint = c.tintBlue,

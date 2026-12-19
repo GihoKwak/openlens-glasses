@@ -46,6 +46,12 @@ data class RealtimeConfig(
      * field. With [thinkingLevel] LOW or higher the server only accepts `NON_BLOCKING` declarations.
      */
     val functionBehavior: String? = null,
+    /**
+     * Sends `contextWindowCompression: { slidingWindow: {} }` on standard Live sessions so long
+     * conversations and snapshots don't hit the context/TPM wall and force a reconnect (which burns
+     * an extra daily RPD slot on `gemini-live-1` free tier).
+     */
+    val enableContextCompression: Boolean = true,
 ) {
     init {
         require(apiKey.isNotBlank()) { "apiKey must not be blank" }
@@ -54,7 +60,8 @@ data class RealtimeConfig(
     override fun toString(): String =
         "RealtimeConfig(apiKey=***, modelId=$modelId, voiceName=$voiceName, translateMode=$translateMode, " +
             "translateTargetLang=$translateTargetLang, enableTools=$enableTools, quietMode=$quietMode, " +
-            "enableGoogleSearch=$enableGoogleSearch, thinkingLevel=$thinkingLevel, proactiveVideo=$proactiveVideo)"
+            "enableGoogleSearch=$enableGoogleSearch, thinkingLevel=$thinkingLevel, proactiveVideo=$proactiveVideo, " +
+            "enableContextCompression=$enableContextCompression)"
 }
 
 data class FunctionCall(val id: String?, val name: String, val args: JsonObject)

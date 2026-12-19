@@ -231,8 +231,16 @@
     <string name="settings_wakeword_sub">버튼을 누르지 않고 말로 대화 시작</string>
     <string name="settings_buttons">안경 버튼 동작 바꾸기</string>
     <string name="settings_buttons_sub">뒤 버튼 1번·2번 기능 고르기</string>
+    <string name="settings_hide_notif">퀵패널 상시 알림 숨기기</string>
+    <string name="settings_hide_notif_sub">알림을 꺼도 안경 자동 연결과 백그라운드 AI 대화는 정상 작동해요</string>
+    <string name="settings_hide_notif_hidden">숨겨짐</string>
+    <string name="settings_hide_notif_visible">끄러 가기</string>
 
     <string name="settings_sec_more">도움말 · 기타</string>
+    <string name="settings_check_update">앱 업데이트 확인</string>
+    <string name="settings_check_update_sub">현재 v%1$s · GitHub 최신 버전을 확인하고 바로 설치해요</string>
+    <string name="settings_check_update_checking">확인 중...</string>
+    <string name="settings_check_update_btn">확인</string>
     <string name="settings_replay_guide">처음 설정 가이드 다시 보기</string>
     <string name="settings_replay_guide_sub">안경 연결 · 무료 AI 키 받기 · 버튼 사용법</string>
     <string name="settings_github">GitHub 프로젝트 · 별 누르기</string>
@@ -260,6 +268,12 @@
     <string name="adv_selftest_btn_running">확인 중</string>
     <string name="adv_search">대화 중 인터넷 검색 사용</string>
     <string name="adv_search_sub">날씨·최신 뉴스 같은 정보를 구글에서 찾아 답해요</string>
+    <string name="adv_thinking">AI 생각 깊이 (추론 수준)</string>
+    <string name="adv_thinking_sub">복잡한 질문만 잠시 생각한 뒤 답해요 · 4 Live 전환 시 자동 꺼짐</string>
+    <string name="adv_thinking_low">낮음 (LOW)</string>
+    <string name="adv_thinking_off">끄기 (MINIMAL)</string>
+    <string name="adv_auto_update">앱 실행 시 자동 업데이트 확인</string>
+    <string name="adv_auto_update_sub">새 버전이 올라오면 팝업으로 알려줘요</string>
     <string name="adv_proactive">카메라 보고 먼저 말 걸기</string>
     <string name="adv_proactive_sub">실시간 화면에 변화가 보이면 AI가 먼저 알려줘요</string>
     <string name="adv_echo">안경 소리 울림 방지</string>
@@ -355,4 +369,20 @@
     <string name="svc_live_vision_streaming">실시간 화면을 보고 있어요</string>
     <string name="svc_need_api_key">설정에서 구글 AI 열쇠(API 키)를 먼저 넣어 주세요</string>
     <string name="svc_media_count_default">연결 후 조회</string>
+
+    <!-- 앱 자동 업데이트 -->
+    <string name="action_later">나중에</string>
+    <string name="update_dialog_title">새 버전이 있어요 (%1$s)</string>
+    <string name="update_personal_build_warn">현재 개인(자동 티켓) 빌드 사용 중이에요. GitHub 공개 APK로 설치하면 자동 티켓 모듈이 제외됩니다.</string>
+    <string name="update_download_install">다운로드 후 설치</string>
+    <string name="update_downloading">다운로드 중...</string>
+    <string name="update_downloading_progress">다운로드 중 %1$d%% (%2$s / %3$s)</string>
+    <string name="update_need_install_perm">APK를 바로 설치하려면 \'이 출처 허용\' 권한이 필요해요. 허용 후 돌아오면 설치가 이어집니다.</string>
+    <string name="update_allow_install">설치 권한 허용하기</string>
+    <string name="update_error_fmt">업데이트 오류: %1$s</string>
+    <string name="update_retry">다시 시도</string>
+    <string name="update_open_github">GitHub에서 받기</string>
+    <string name="update_skip_version">이 버전 건너뛰기</string>
+    <string name="toast_update_latest">최신 버전이에요 (v%1$s)</string>
+    <string name="toast_update_failed">업데이트 확인 실패: %1$s</string>
 </resources>

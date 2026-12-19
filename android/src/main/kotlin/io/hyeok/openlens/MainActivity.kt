@@ -1,13 +1,18 @@
 package io.hyeok.openlens
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.core.app.NotificationManagerCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -47,7 +52,12 @@ import io.hyeok.openlens.android.ui.components.GitHubStarSheet
 import io.hyeok.openlens.android.ui.components.GlassStatusPill
 import io.hyeok.openlens.android.ui.components.IosFloatingTabBar
 import io.hyeok.openlens.android.ui.components.OPENLENS_GITHUB_URL
+import io.hyeok.openlens.android.ui.components.UpdateAvailableDialog
+import io.hyeok.openlens.android.ui.components.UpdateDialogUiState
 import io.hyeok.openlens.android.ui.icons.OpenLensIcons
+import io.hyeok.openlens.android.update.AppUpdater
+import io.hyeok.openlens.android.update.ReleaseInfo
+import io.hyeok.openlens.android.update.UpdateCheckResult
 import io.hyeok.openlens.android.ui.screens.ControlsScreen
 import io.hyeok.openlens.android.ui.screens.ControlsUiState
 import io.hyeok.openlens.android.ui.screens.GalleryScreen
@@ -60,7 +70,9 @@ import io.hyeok.openlens.android.ui.theme.LocalOpenLensColors
 import io.hyeok.openlens.android.ui.theme.OpenLensTheme
 import io.hyeok.openlens.core.realtime.LiveSelfTest
 import io.hyeok.openlens.core.realtime.RealtimeConfig
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.File
 
 private const val EXTRA_DEBUG_TOOL_PROBE = "debug_tool_probe"
 private const val EXTRA_DEBUG_ACTION = "debug_action"
@@ -79,6 +91,10 @@ class MainActivity : ComponentActivity() {
     private val apiTestReport = mutableStateOf<String?>(null)
     private val showOnboarding = mutableStateOf(false)
     private val showStarSheet = mutableStateOf(false)
+    private val updateChecking = mutableStateOf(false)
+    private val updateDialogState = mutableStateOf<UpdateDialogUiState?>(null)
+    private var updateDownloadJob: Job? = null
+    private var pendingInstallApk: File? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -118,6 +134,9 @@ class MainActivity : ComponentActivity() {
 
         if (!shouldStartOnboarding) {
             requestNeededPermissions()
+            if (prefs.autoCheckUpdates) {
+                checkForUpdates(manual = false)
+            }
         }
         refreshTimelineAndSnapshots()
         handleLaunchIntent(intent)
@@ -242,12 +261,152 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshTimelineAndSnapshots()
         refreshBondedAndUi()
+        resumePendingApkInstallIfAllowed()
         val cur = SessionStateHolder.state.value
         if (cur.connected) {
             sendServiceAction(GlassSessionService.ACTION_REFRESH_CONFIG)
             if (cur.needsUnlockGuide) {
                 sendServiceAction(GlassSessionService.ACTION_AUTHENTICATE)
             }
+        }
+    }
+
+    private fun isPersistentNotificationHidden(): Boolean {
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return true
+        val nm = getSystemService(NotificationManager::class.java) ?: return false
+        val ch = nm.getNotificationChannel(GlassSessionService.CHANNEL_ID) ?: return false
+        return ch.importance == NotificationManager.IMPORTANCE_NONE
+    }
+
+    private fun openPersistentNotificationSettings() {
+        // Ensure the minimal channel exists before deep-linking to its toggle in system settings.
+        getSystemService(NotificationManager::class.java)?.let { nm ->
+            if (nm.getNotificationChannel(GlassSessionService.CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        GlassSessionService.CHANNEL_ID,
+                        "OpenLens 안경 연결 (최소화)",
+                        NotificationManager.IMPORTANCE_MIN,
+                    ).apply {
+                        setShowBadge(false)
+                        setSound(null, null)
+                        enableVibration(false)
+                        enableLights(false)
+                        lockscreenVisibility = Notification.VISIBILITY_SECRET
+                    }
+                )
+            }
+        }
+        val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, GlassSessionService.CHANNEL_ID)
+        }
+        val fallbackIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        runCatching { startActivity(channelIntent) }
+            .onFailure { runCatching { startActivity(fallbackIntent) } }
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateChecking.value) return
+        updateChecking.value = true
+        lifecycleScope.launch {
+            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            updateChecking.value = false
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val release = result.release
+                    if (!manual && prefs.skippedUpdateTag.equals(release.tagName, ignoreCase = true)) {
+                        return@launch
+                    }
+                    updateDialogState.value = UpdateDialogUiState(
+                        release = release,
+                        isPersonalBuild = GlassSessionService.hasAutoTicketProvider(),
+                    )
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    if (manual) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_update_latest, BuildConfig.VERSION_NAME),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    Log.w("AppUpdater", "Update check failed: ${result.message}")
+                    if (manual) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_update_failed, result.message),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startUpdateDownloadAndInstall(release: ReleaseInfo) {
+        if (!AppUpdater.canRequestPackageInstalls(this)) {
+            updateDialogState.value = updateDialogState.value?.copy(
+                needsInstallPermission = true,
+                errorMessage = null,
+            )
+            return
+        }
+        updateDownloadJob?.cancel()
+        updateDialogState.value = updateDialogState.value?.copy(
+            isDownloading = true,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSizeBytes,
+            needsInstallPermission = false,
+            errorMessage = null,
+        )
+        updateDownloadJob = lifecycleScope.launch {
+            runCatching {
+                val apkFile = AppUpdater.downloadApk(this@MainActivity, release) { dl, total ->
+                    runOnUiThread {
+                        updateDialogState.value = updateDialogState.value?.copy(
+                            isDownloading = true,
+                            downloadedBytes = dl,
+                            totalBytes = total,
+                        )
+                    }
+                }
+                pendingInstallApk = apkFile
+                updateDialogState.value = updateDialogState.value?.copy(isDownloading = false)
+                if (AppUpdater.canRequestPackageInstalls(this@MainActivity)) {
+                    pendingInstallApk = null
+                    AppUpdater.launchApkInstaller(this@MainActivity, apkFile)
+                    updateDialogState.value = null
+                } else {
+                    updateDialogState.value = updateDialogState.value?.copy(needsInstallPermission = true)
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                Log.w("AppUpdater", "APK download/install failed", err)
+                updateDialogState.value = updateDialogState.value?.copy(
+                    isDownloading = false,
+                    errorMessage = err.message ?: err.javaClass.simpleName,
+                )
+            }
+        }
+    }
+
+    private fun resumePendingApkInstallIfAllowed() {
+        if (!AppUpdater.canRequestPackageInstalls(this)) return
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists()) {
+            pendingInstallApk = null
+            updateDialogState.value = null
+            runCatching { AppUpdater.launchApkInstaller(this, apk) }
+            return
+        }
+        val dialog = updateDialogState.value
+        if (dialog != null && dialog.needsInstallPermission && !dialog.isDownloading) {
+            startUpdateDownloadAndInstall(dialog.release)
         }
     }
 
@@ -259,7 +418,8 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            add(Manifest.permission.POST_NOTIFICATIONS)
+            // Intentionally do NOT request POST_NOTIFICATIONS: on Android 13+ the foreground service
+            // keeps BLE auto-wake and background AI running without showing a persistent shade card.
             add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
         add(Manifest.permission.RECORD_AUDIO)
@@ -566,12 +726,16 @@ class MainActivity : ComponentActivity() {
                             remapWakeWord = prefs.remapWakeWord,
                             authStatusText = session.authStatusText,
                             liveGoogleSearch = prefs.liveGoogleSearch,
+                            liveThinkingLevel = prefs.liveThinkingLevel,
                             liveProactiveVideo = prefs.liveProactiveVideo,
                             echoSuppressionEnabled = prefs.echoSuppressionEnabled,
                             liveVisionGlassesMic = prefs.liveVisionGlassesMic,
                             answerDetail = prefs.answerDetail,
                             speechPace = prefs.speechPace,
                             snapshotRetentionDays = prefs.snapshotRetentionDays,
+                            persistentNotifHidden = remember(version) { isPersistentNotificationHidden() },
+                            autoCheckUpdates = prefs.autoCheckUpdates,
+                            updateChecking = updateChecking.value,
                             apiTestRunning = apiTestRunning.value,
                             apiTestReport = apiTestReport.value,
                         ),
@@ -580,6 +744,14 @@ class MainActivity : ComponentActivity() {
                         onDismissApiTest = { apiTestReport.value = null; prefsVersion.value++ },
                         onToggleGoogleSearch = { enabled ->
                             prefs.liveGoogleSearch = enabled
+                            prefsVersion.value++
+                        },
+                        onToggleThinkingLevel = {
+                            prefs.liveThinkingLevel = if (prefs.liveThinkingLevel.equals("LOW", ignoreCase = true)) {
+                                ""
+                            } else {
+                                SecurePreferences.DEFAULT_THINKING_LEVEL
+                            }
                             prefsVersion.value++
                         },
                         onToggleProactiveVideo = { enabled ->
@@ -613,6 +785,12 @@ class MainActivity : ComponentActivity() {
                         onCycleSnapshotRetention = {
                             val steps = listOf(1, 7, 30, 0)
                             prefs.snapshotRetentionDays = steps[(steps.indexOf(prefs.snapshotRetentionDays) + 1) % steps.size]
+                            prefsVersion.value++
+                        },
+                        onOpenNotificationSettings = { openPersistentNotificationSettings() },
+                        onCheckForUpdates = { checkForUpdates(manual = true) },
+                        onToggleAutoCheckUpdates = { enabled ->
+                            prefs.autoCheckUpdates = enabled
                             prefsVersion.value++
                         },
                         onSelectDevice = { dev: ScannedGlass ->
@@ -694,7 +872,10 @@ class MainActivity : ComponentActivity() {
                             Toast.makeText(this@MainActivity, getString(R.string.toast_ticket_saved), Toast.LENGTH_SHORT).show()
                         },
                         onSaveModels = { live, trans, voice, lang ->
-                            if (live.isNotBlank()) prefs.liveModelId = live
+                            if (live.isNotBlank()) {
+                                prefs.liveModelId = live
+                                prefs.live1ExhaustedUntilMs = 0L
+                            }
                             if (trans.isNotBlank()) prefs.translateModelId = trans
                             if (voice.isNotBlank()) prefs.voiceName = voice
                             if (lang.isNotBlank()) prefs.translateTargetLang = lang
@@ -738,6 +919,28 @@ class MainActivity : ComponentActivity() {
                 onNeverShowAgain = {
                     prefs.starPromptDismissed = true
                     showStarSheet.value = false
+                },
+            )
+        }
+
+        updateDialogState.value?.let { dialogState ->
+            UpdateAvailableDialog(
+                state = dialogState,
+                onDownloadAndInstall = { startUpdateDownloadAndInstall(dialogState.release) },
+                onOpenInstallPermission = {
+                    runCatching { AppUpdater.openInstallPermissionSettings(this@MainActivity) }
+                },
+                onOpenReleasePage = {
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(dialogState.release.htmlUrl)))
+                    }
+                },
+                onSkipVersion = {
+                    prefs.skippedUpdateTag = dialogState.release.tagName
+                    updateDialogState.value = null
+                },
+                onDismiss = {
+                    updateDialogState.value = null
                 },
             )
         }

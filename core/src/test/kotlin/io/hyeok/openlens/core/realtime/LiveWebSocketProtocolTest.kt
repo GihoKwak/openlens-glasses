@@ -44,11 +44,11 @@ class LiveWebSocketProtocolTest {
     @Test
     fun `standard setup`() {
         val setup = json(LiveWebSocketProtocol.setupMessage(live)).o("setup")
-        assertEquals("models/gemini-4-live", setup.s("model"))
+        assertEquals("models/gemini-live-1", setup.s("model"))
         val gen = setup.o("generationConfig")
         assertEquals(listOf("AUDIO"), gen.getValue("responseModalities").jsonArray.map { it.jsonPrimitive.content })
         assertEquals("VoiceA", gen.o("speechConfig").o("voiceConfig").o("prebuiltVoiceConfig").s("voiceName"))
-        // Default leaves thinking to the server (MINIMAL): LOW and above stopped tool calls arriving.
+        // Default leaves thinking to the server (MINIMAL): explicit LOW is opted in by the app layer.
         assertFalse("thinkingConfig" in gen)
         val explicit = json(LiveWebSocketProtocol.setupMessage(live.copy(thinkingLevel = "MINIMAL"))).o("setup").o("generationConfig")
         assertEquals("MINIMAL", explicit.o("thinkingConfig").s("thinkingLevel"))
@@ -56,6 +56,7 @@ class LiveWebSocketProtocolTest {
         assertEquals("You are a helpful assistant.", setup.o("systemInstruction").getValue("parts").jsonArray[0].jsonObject.s("text"))
         assertEquals(JsonObject(emptyMap()), setup.o("inputAudioTranscription"))
         assertEquals(JsonObject(emptyMap()), setup.o("outputAudioTranscription"))
+        assertEquals(JsonObject(emptyMap()), setup.o("contextWindowCompression").o("slidingWindow"))
 
         val tools = setup.getValue("tools").jsonArray.map { it.jsonObject }
         assertEquals(JsonObject(emptyMap()), tools[0].o("googleSearch"))
@@ -107,6 +108,13 @@ class LiveWebSocketProtocolTest {
 
         assertEquals("models/custom-live", LiveWebSocketProtocol.resolveModel(live.copy(modelId = "custom-live")))
         assertEquals("models/x", LiveWebSocketProtocol.resolveModel(live.copy(modelId = "models/x")))
+        assertTrue(LiveWebSocketProtocol.isLive1Model("gemini-live-1"))
+        assertTrue(LiveWebSocketProtocol.isLive1Model("models/gemini-live-1"))
+        assertFalse(LiveWebSocketProtocol.isLive1Model("gemini-4-live"))
+        assertTrue(LiveWebSocketProtocol.isFourLiveModel("models/gemini-4-live"))
+
+        val noCompression = json(LiveWebSocketProtocol.setupMessage(live.copy(enableContextCompression = false))).o("setup")
+        assertFalse("contextWindowCompression" in noCompression)
     }
 
     @Test
@@ -118,6 +126,7 @@ class LiveWebSocketProtocolTest {
         assertEquals("ko", tc.s("targetLanguageCode"))
         assertTrue(tc.getValue("echoTargetLanguage").jsonPrimitive.boolean)
         assertFalse("thinkingConfig" in gen)
+        assertFalse("contextWindowCompression" in setup)
         assertFalse("tools" in setup)
         assertFalse("systemInstruction" in setup)
     }
