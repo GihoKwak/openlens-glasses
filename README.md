@@ -8,11 +8,11 @@
 
 <h1 align="center">OpenLens — Gemini Live for HeyCyan-Compatible AI Smart Glasses</h1>
 
-<h3 align="center">Talk to Gemini Live directly from your HeyCyan-compatible smart glasses — no vendor cloud, no subscription.</h3>
+<h3 align="center">Keep your phone in your pocket. Look, ask, and hear answers straight through your smart glasses.</h3>
 
 <p align="center">
-  <strong>OpenLens</strong> is a serverless (BYOK) open-source Android companion app built for <strong>HeyCyan-compatible dual-chip BLE + Wi-Fi AI smart glasses</strong>.<br/>
-  Keep your phone in your pocket for voice AI, point-of-view photo Q&A, live 1fps vision, real-time translation, and phone controls.
+  <strong>OpenLens</strong> is an open-source, serverless (BYOK) Android companion app for <strong>HeyCyan-compatible dual-chip BLE + Wi-Fi AI smart glasses</strong>.<br/>
+  Wire your own <strong>Gemini Live API</strong> key straight to your glasses for real-time voice AI, point-of-view photo Q&A, 1fps live vision, streaming translation, and phone controls.
 </p>
 
 <p align="center">
@@ -28,6 +28,7 @@
 </p>
 
 <p align="center">
+  <a href="#what-do-you-actually-use-ai-glasses-for">Use Cases</a> ·
   <a href="#why-openlens">Why</a> ·
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -38,14 +39,28 @@
 
 ---
 
+## What Do You Actually Use AI Glasses For?
+
+*"Can't I just pull out my phone and open Gemini?"* That is the first question everyone asks.
+
+The difference isn't the feature list — it's **friction**. Reaching into your pocket, unlocking the screen, launching the camera, and staring down takes just enough effort that nine times out of ten you skip asking. Glasses keep your head up and both hands free: one temple tap or a quick phrase sends your question and plays the answer into open-ear speakers without blocking the world around you.
+
+- **When your hands are messy or busy (Cooking, DIY, Repairs):** Standing over a pan with oiled hands — *"Does this look ready to flip? Set a 3-minute timer."* Stuck on flat-pack furniture, a PC build, or a bike repair? Say *"Turn on live camera"* and talk through what you're holding in real time.
+- **Travel and foreign menus without awkward phone-pointing:** Instead of hovering a translator app over a restaurant menu, just look down and ask *"What's the house specialty here that isn't spicy?"* Switch to Translate mode to hear a local guide or clerk straight in your ears, or say *"Walk me back to the hotel"* with both hands on your luggage.
+- **Grocery aisles, pharmacies, and shopping:** Holding two boxes with tiny nutrition labels — *"Which one has less sugar, and what does it go for online?"* OpenLens captures what's in front of you and chains a live web search into a single spoken answer.
+- **Museums, galleries, and unfamiliar neighborhoods:** Skip renting audio guides or scanning QR plaques. Look at a painting or building and ask *"Who made this, and why is it built that way?"* — then keep asking follow-ups. Say *"Keep that photo"* anytime you want a placard or view saved to your gallery.
+- **Whiteboards, lectures, and thoughts on the move:** Glance at a schedule poster or whiteboard and say *"Add that date to my calendar"* or *"Save the key points as a note."* Walking in the rain with an umbrella? Skip tracks, toggle the flashlight, start Google Maps or Naver Map, or draft a text by voice. Ideas you talk through on a walk stay in your local history as text and snapshots, ready to pick back up later.
+
+---
+
 ## Why OpenLens
 
-Stock smart-glasses companion apps route your voice and photos through vendor cloud servers, lock you to fixed models, and rarely integrate with your phone's daily tools. OpenLens connects your glasses directly to **your own Gemini API key** on your phone.
+The glasses hardware is light and capable, but stock companion apps bounce your voice and photos through vendor cloud servers, lock you to sluggish single-turn models, and stay cut off from your phone's tools. OpenLens wires your glasses directly to **your own Gemini API key** on your phone.
 
 | | Stock Vendor App | OpenLens (BYOK) |
 |---|---|---|
 | **Data path** | Glasses → Phone → Vendor cloud | Glasses → Phone → Your Gemini API directly |
-| **Voice AI** | Single-turn, slow round-trip | Real-time bidirectional `gemini-4-live` (barge-in supported) |
+| **Voice AI** | Single-turn, slow round-trip | Real-time bidirectional `gemini-live-1` / `gemini-4-live` (barge-in supported) |
 | **Visual Q&A** | Manual capture & wait | Voice-triggered BLE snapshots + on-demand 1fps Wi-Fi Direct vision |
 | **Live Translation** | Separate mode / limited | `gemini-4-live-translate` streaming audio into open-ear speakers |
 | **Phone Controls** | None | Timers, alarms, navigation, flashlight, media, calls/SMS, notes |
@@ -57,15 +72,15 @@ Stock smart-glasses companion apps route your voice and photos through vendor cl
 
 ## Features
 
-- **Real-time Voice AI (`gemini-4-live`):** Full-duplex BLE Opus microphone stream with open-ear speaker echo suppression and A2DP stereo output (never drops to low-quality phone-call audio).
-- **Hands-Free Visual Q&A:** Ask *"What's in front of me?"* or double-press the AI temple button to capture a BLE snapshot (`960×720`) and attach it directly to the AI turn.
+- **Real-time Voice AI (`gemini-live-1` · `gemini-4-live`):** Full-duplex BLE Opus microphone stream with open-ear speaker echo suppression and A2DP stereo output (never drops to low-quality phone-call audio). Uses `gemini-live-1` by default and falls back automatically to `gemini-4-live`.
+- **Hands-Free Visual Q&A:** Ask *"What's in front of me?"* or double-press the AI temple button to capture a BLE snapshot (`960×720`) and attach it directly to the AI turn. Say *"Keep that photo"* to save any snapshot permanently to your gallery.
 - **On-Demand Live Vision (1fps HD):** Say *"Turn on live camera"* to open a silent Wi-Fi Direct P2P RTSP stream (`1600×1200`) while keeping your phone's internet active. *(Note: firmware locks the glasses mic during RTSP, so live video uses the phone microphone by default; a BLE snapshot-loop option keeps the glasses mic.)*
 - **Real-Time Translation (`gemini-4-live-translate`):** Switch to Translate mode to hear live speech translated directly into your open-ear speakers.
-- **Pocket Phone Controls:** Start navigation (Naver Map / Google Maps), set timers & alarms, toggle flashlight, control media, save notes, add calendar events, open apps, or draft calls/SMS by voice.
+- **Pocket Phone Controls:** Start navigation (Naver Map / Google Maps), set timers & alarms, toggle flashlight, control media, save notes, add calendar events, open apps, or open prefilled call/SMS screens by voice.
 - **Hands-Free End & Quiet Mode:** Say *"End conversation"* to close the session cleanly, or enable Quiet Mode for silent transcript-only answers in libraries or subways.
 - **Wi-Fi Direct Media Import:** Pull full-resolution photos, videos, and recordings from the glasses directly into your Android Gallery (`Pictures/OpenLens`, `Movies/OpenLens`).
-- **Zero-Idle Battery:** Uses Android `CompanionDeviceManager` so the foreground service runs only while the glasses are connected.
-- **1-Minute Guided Setup:** Built-in 3-step onboarding with one-tap Google AI Studio link, clipboard paste, and bottom-sheet pickers for voice and language.
+- **Zero-Idle Battery & Silent Notification:** Uses Android `CompanionDeviceManager` so the foreground service runs only while the glasses are connected, with an option to keep standby notifications silent.
+- **1-Minute Guided Setup & In-App Updater:** Built-in 3-step onboarding with one-tap Google AI Studio link, clipboard paste, bottom-sheet pickers for voice and language, and in-app GitHub Release update checks.
 
 ---
 
@@ -88,7 +103,7 @@ Stock smart-glasses companion apps route your voice and photos through vendor cl
 ```mermaid
 flowchart LR
     G["Smart Glasses<br/>(BLE Opus + Camera)"] <-->|"BLE GATT &<br/>Wi-Fi Direct P2P"| A["OpenLens Android<br/>(:core + Foreground Service)"]
-    A <-->|"WSS (Your API Key)"| L["Google Gemini Live API<br/>(gemini-4-live / translate)"]
+    A <-->|"WSS (Your API Key)"| L["Google Gemini Live API<br/>(gemini-live-1 / 4-live / translate)"]
     A --> D["Local SQLite &<br/>Android Gallery"]
 ```
 
