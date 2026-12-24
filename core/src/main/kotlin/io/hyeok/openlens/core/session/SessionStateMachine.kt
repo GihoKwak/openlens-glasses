@@ -44,6 +44,10 @@ enum class TriggerInput {
     WatchToggleVision,
     SilenceTimeout,
 
+    /** Picks a conversation up again after a link stall. Only from Idle, whatever the button is mapped to. */
+    ResumeVoice,
+    ResumeTranslate,
+
     /** The realtime model started emitting audio (Listening → Speaking). */
     ModelSpeechStarted,
 
@@ -116,14 +120,18 @@ object SessionStateMachine {
             TriggerInput.DeviceVoiceEnded ->
                 if (state == Idle) Transition(Idle)
                 else Transition(state, listOf(SendBle(GlassesCommands.startContinuousAiVoice())))
+            TriggerInput.ResumeVoice -> if (state == Idle) apply(state, START_VOICE_LIVE) else Transition(state)
+            TriggerInput.ResumeTranslate -> if (state == Idle) apply(state, TOGGLE_TRANSLATE) else Transition(state)
             TriggerInput.SilenceTimeout ->
                 if (state == Listening) Transition(Idle, listOf(StopRealtime)) else Transition(state)
             TriggerInput.DeviceInterrupted -> when (state) {
                 Idle -> Transition(Idle)
                 // The glasses' own end/abort signal must not close the AI session; re-enter continuous mic mode.
                 Listening -> Transition(Listening, listOf(SendBle(GlassesCommands.startContinuousAiVoice())))
-                Speaking -> Transition(Listening, listOf(InterruptPlayback))
-                Translating, LiveVision -> Transition(state, listOf(InterruptPlayback))
+                Speaking -> Transition(Listening, listOf(InterruptPlayback, SendBle(GlassesCommands.startContinuousAiVoice())))
+                Translating -> Transition(Translating, listOf(InterruptPlayback, SendBle(GlassesCommands.startContinuousAiVoice())))
+                // Here the camera path owns the microphone (RTSP refuses it, the snapshot loop reopens it).
+                LiveVision -> Transition(LiveVision, listOf(InterruptPlayback))
             }
             TriggerInput.ModelSpeechStarted -> Transition(if (state == Listening) Speaking else state)
             TriggerInput.ModelTurnComplete -> Transition(if (state == Speaking) Listening else state)

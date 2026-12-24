@@ -152,15 +152,36 @@ class SessionStateMachineTest {
         assertEquals(t(LiveVision), reduce(LiveVision, SilenceTimeout))
         assertEquals(t(Idle), reduce(Idle, SilenceTimeout))
 
-        assertEquals(t(Listening, InterruptPlayback), reduce(Speaking, DeviceInterrupted))
+        // The abort may also have closed the glasses microphone: reopen it, or "listening" is a lie.
+        assertEquals(t(Listening, InterruptPlayback, mic), reduce(Speaking, DeviceInterrupted))
         assertEquals(t(Listening, mic), reduce(Listening, DeviceInterrupted))
-        assertEquals(t(Translating, InterruptPlayback), reduce(Translating, DeviceInterrupted))
+        assertEquals(t(Translating, InterruptPlayback, mic), reduce(Translating, DeviceInterrupted))
+        // The camera/RTSP path owns the microphone during live vision.
+        assertEquals(t(LiveVision, InterruptPlayback), reduce(LiveVision, DeviceInterrupted))
         assertEquals(t(Idle), reduce(Idle, DeviceInterrupted))
 
         assertEquals(t(Speaking), reduce(Listening, ModelSpeechStarted))
         assertEquals(t(Listening), reduce(Speaking, ModelTurnComplete))
         assertEquals(t(Idle), reduce(Idle, ModelSpeechStarted))
         assertEquals(t(LiveVision), reduce(LiveVision, ModelTurnComplete))
+    }
+
+    @Test
+    fun `resuming ignores the button mapping and never touches a running session`() {
+        val remapped = ButtonRemapConfig(
+            aiSingleIdle = RemapAction.CAPTURE_SNAPSHOT_AND_ASK,
+            wakeWord = RemapAction.TOGGLE_TRANSLATE,
+        )
+        val voice = reduce(Idle, TriggerInput.ResumeVoice, remapped)
+        assertEquals(Listening, voice.newState)
+        assertTrue(StartRealtime(false) in voice.effects && voice.effects.none { it is SessionEffect.CaptureSnapshot })
+        val translate = reduce(Idle, TriggerInput.ResumeTranslate, remapped)
+        assertEquals(Translating, translate.newState)
+        assertTrue(StartRealtime(true) in translate.effects)
+        for (s in SessionState.entries.filter { it != Idle }) {
+            assertEquals(t(s), reduce(s, TriggerInput.ResumeVoice, remapped))
+            assertEquals(t(s), reduce(s, TriggerInput.ResumeTranslate, remapped))
+        }
     }
 
     @Test

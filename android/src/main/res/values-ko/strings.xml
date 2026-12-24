@@ -354,6 +354,10 @@
     <string name="svc_idle_wait">안경 전원을 켜면 자동으로 연결돼요</string>
     <string name="svc_auth_waiting">연결 대기 중</string>
     <string name="svc_ready">준비 완료 · 안경 버튼을 눌러 말해 보세요</string>
+    <string name="svc_mic_stopped">안경 마이크가 멈춰 대화를 끝냈어요 · 버튼을 눌러 다시 시작해 주세요</string>
+    <string name="svc_link_recovering">안경 통신이 멈춰 대화를 끝냈어요 · 다시 연결하고 있어요...</string>
+    <string name="svc_link_recovering_resume">안경 통신이 멈췄어요 · 다시 연결해서 대화를 이어갈게요...</string>
+    <string name="svc_link_restored_ended">다시 연결됐어요 · AI 버튼을 누르면 새 대화를 시작해요</string>
     <string name="svc_ready_short">연결 준비 완료</string>
     <string name="svc_connecting_named">%1$s 연결 중...</string>
     <string name="svc_preparing">안경 준비 중...</string>

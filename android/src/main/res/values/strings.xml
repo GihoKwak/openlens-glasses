@@ -354,6 +354,10 @@
     <string name="svc_idle_wait">Auto-connects when your glasses turn on</string>
     <string name="svc_auth_waiting">Waiting to connect</string>
     <string name="svc_ready">Ready · Press the glasses button to talk</string>
+    <string name="svc_mic_stopped">Glasses mic stopped, so the chat ended · Press the button to start again</string>
+    <string name="svc_link_recovering">Glasses stopped responding, so the chat ended · Reconnecting...</string>
+    <string name="svc_link_recovering_resume">Glasses stopped responding · Reconnecting to continue the chat...</string>
+    <string name="svc_link_restored_ended">Reconnected · Press the AI button to start a new chat</string>
     <string name="svc_ready_short">Ready</string>
     <string name="svc_connecting_named">Connecting to %1$s...</string>
     <string name="svc_preparing">Preparing glasses...</string>

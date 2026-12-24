@@ -71,8 +71,13 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import io.hyeok.openlens.core.session.ButtonRemapConfig
 import io.hyeok.openlens.core.session.Cues
+import io.hyeok.openlens.core.session.LinkRecovery
+import io.hyeok.openlens.core.session.LinkState
 import io.hyeok.openlens.core.session.RemapAction
+import io.hyeok.openlens.core.session.MicAction
+import io.hyeok.openlens.core.session.MicStreamWatchdog
 import io.hyeok.openlens.core.session.SessionEffect
+import io.hyeok.openlens.core.session.SessionResume
 import io.hyeok.openlens.core.session.SessionState
 import io.hyeok.openlens.core.session.SessionStateMachine
 import io.hyeok.openlens.core.session.TriggerInput
@@ -178,6 +183,50 @@ class GlassSessionService : Service() {
     @Volatile private var bleBondRepairAttempted: Boolean = false
     @Volatile private var pendingMigrateOldBindId: String? = null
     private val authMutex = Mutex()
+    /** MAC of the glasses [linkRecovery] is bringing back. */
+    @Volatile private var recoveringMac: String = ""
+    private val sessionResume = SessionResume()
+    private val linkRecovery = LinkRecovery(scope, object : LinkRecovery.Link {
+        private var wifiLeftOn = false
+
+        override val state: LinkState
+            get() = when (bleClient.connectionState.value) {
+                BleConnectionState.DISCONNECTED -> LinkState.DOWN
+                BleConnectionState.CONNECTING -> LinkState.CONNECTING
+                BleConnectionState.READY -> LinkState.READY
+            }
+        override val unlocked: Boolean get() = gatePassed
+
+        override suspend fun endSession() {
+            // No stop frames here: the link does not answer. [onRestored] sends them.
+            wifiLeftOn = visionWifiStarted
+            // Ending the session writes its last turn to the timeline and forgets its id.
+            sessionResume.capture(sessionState, currentSessionId, System.currentTimeMillis())
+            if (!endSessionWithError()) sessionResume.clear()
+            SessionStateHolder.update { it.copy(statusLine = linkRecoveringStatus()) }
+        }
+
+        override fun disconnect() = bleClient.disconnect()
+        override fun connect() = connectToDevice(recoveringMac)
+
+        override suspend fun onRestored(unlocked: Boolean) {
+            Log.i(TAG, "BLE link restored after a stall (unlocked=$unlocked)")
+            if (unlocked && sessionState == SessionState.Idle) {
+                // The glasses never heard that the session ended. Left in continuous voice mode they
+                // would not report the AI button; left in RTSP mode they would refuse the microphone.
+                if (wifiLeftOn) bleClient.sendFrame(GlassesCommands.stopWifi())
+                bleClient.sendFrame(GlassesCommands.stopAiVoice())
+                bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.LISTENING))
+            }
+            if (sessionResume.isPending) resumeStalledSession(if (wifiLeftOn) RESUME_AFTER_WIFI_MS else RESUME_AFTER_STOP_MS)
+        }
+
+        override fun onFailed() {
+            sessionResume.clear()
+            Log.w(TAG, "BLE link did not come back after a stall")
+            if (!isScanning && !isRepairingBond) disconnectAndStop(getString(R.string.svc_disconnected_idle))
+        }
+    })
     @Volatile private var isScanning: Boolean = false
     @Volatile private var snapshotFastMode: Boolean = false
     @Volatile private var pendingSnapshot: PendingSnapshot? = null
@@ -187,6 +236,10 @@ class GlassSessionService : Service() {
     @Volatile private var continuousMicActive: Boolean = false
     @Volatile private var pendingContinuousUpgrade: Boolean = false
     @Volatile private var pausedMicForCamera: Boolean = false
+    /** The last `0x07` was refused because the glasses are doing something else (recording, transfer...). */
+    @Volatile private var micBlockedByMode: Boolean = false
+    /** True while the ongoing notification shows a session text that must be cleared when it ends. */
+    @Volatile private var notificationShowsSession: Boolean = false
     @Volatile private var retriedSnapAfterBusy7: Boolean = false
     @Volatile private var retriedRtspAfterBusy7: Boolean = false
     @Volatile private var rtspFallbackChannelTried: Boolean = false
@@ -332,6 +385,7 @@ class GlassSessionService : Service() {
                 else -> null
             }
             if (action != null) onStartCommand(Intent(action), 0, 0)
+            if (intent.getStringExtra("action") == "stall") startLinkRecovery("debug request")
             intent.getStringExtra("say")?.let { raw ->
                 onStartCommand(Intent(ACTION_DEBUG_SAY).putExtra(EXTRA_DEBUG_TEXT, raw.replace('_', ' ')), 0, 0)
             }
@@ -360,8 +414,8 @@ class GlassSessionService : Service() {
             ACTION_STOP_IF_DEVICE -> {
                 val mac = intent.getStringExtra(EXTRA_MAC)?.uppercase().orEmpty()
                 val sameDevice = mac.isBlank() || activeMac.equals(mac, ignoreCase = true)
-                if (isRepairingBond) {
-                    Log.i(TAG, "Ignoring STOP_IF_DEVICE($mac): BLE bond repair in progress")
+                if (isRepairingBond || linkRecovery.isRunning) {
+                    Log.i(TAG, "Ignoring STOP_IF_DEVICE($mac): BLE bond repair or link recovery in progress")
                 } else if (sameDevice && bleClient.connectionState.value == BleConnectionState.READY) {
                     // One transport (BR/EDR or LE) dropping is not the glasses powering off; if they
                     // really went away, the GATT link reports DISCONNECTED and we stop then.
@@ -581,6 +635,8 @@ class GlassSessionService : Service() {
     }
 
     private fun connectToDevice(mac: String) {
+        // The user picked other glasses while the old link was being brought back.
+        if (linkRecovery.isRunning && !mac.equals(recoveringMac, ignoreCase = true)) linkRecovery.cancel()
         val bleState = bleClient.connectionState.value
         if (activeMac.equals(mac, ignoreCase = true) && bleState != BleConnectionState.DISCONNECTED) {
             // CDM presence, the ACL receiver and the UI can all ask at once; reopening a live link
@@ -660,6 +716,8 @@ class GlassSessionService : Service() {
                         bleLinkEncrypted = null
                         bleEncryptWaiter?.cancel()
                         bleEncryptWaiter = null
+                        // No session survives its link; left active, the next button press would "stop" it.
+                        stateMutex.withLock { sessionState = SessionState.Idle }
                         stopRealtimeInternal(sendBleEnd = false)
                         rtspP2pConnector.disconnect()
                         rtspBinder.disconnect()
@@ -671,14 +729,14 @@ class GlassSessionService : Service() {
                                 needsUnlockGuide = false,
                                 isActive = false,
                                 isLiveVisionOn = false,
-                                statusLine = if (shouldShutDown) {
-                                    getString(R.string.svc_disconnected_idle)
-                                } else {
-                                    getString(R.string.svc_idle_wait)
+                                statusLine = when {
+                                    linkRecovery.isRunning -> linkRecoveringStatus()
+                                    shouldShutDown -> getString(R.string.svc_disconnected_idle)
+                                    else -> getString(R.string.svc_idle_wait)
                                 }
                             )
                         }
-                        if (shouldShutDown && !isScanning && !isRepairingBond) {
+                        if (shouldShutDown && !isScanning && !isRepairingBond && !linkRecovery.isRunning) {
                             stopServiceCleanly()
                         }
                     }
@@ -1214,6 +1272,7 @@ class GlassSessionService : Service() {
                         Log.i(TAG, "BLE 0x41 reply: sub=0x${sub?.toString(16)} status=$status busy=$busy raw=${event.payload.joinToString("") { "%02x".format(it) }}")
                         when (sub) {
                             0x07 -> {
+                                micBlockedByMode = event.isActionRejected && busy in MIC_BLOCKING_MODES
                                 if (event.isActionRejected) {
                                     if (sessionState == SessionState.LiveVision && busy == 0x14) {
                                         // Firmware holds the bus in RTSP mode (busy=20). The RTSP audio track
@@ -2025,6 +2084,11 @@ class GlassSessionService : Service() {
                         Log.i(TAG, "Deferring continuous mic (0x07) until camera/RTSP completes")
                         continue
                     }
+                    if (isContinuousStart && input == TriggerInput.DeviceInterrupted && pausedMicForCamera) {
+                        // A capture is running; its own path reopens the microphone when it is done.
+                        Log.i(TAG, "Not reopening the mic after an interrupt: the camera owns the glasses bus")
+                        continue
+                    }
                     if (isContinuousStart) {
                         lastContinuousStartSentMs = System.currentTimeMillis()
                     }
@@ -2400,6 +2464,7 @@ class GlassSessionService : Service() {
         continuousMicActive = false
         pendingContinuousUpgrade = false
         pausedMicForCamera = false
+        micBlockedByMode = false
         modelSpeakingActive = false
         echoMuteUntilMs = 0L
         bleVisionSnapWaiter?.cancel()
@@ -2410,6 +2475,7 @@ class GlassSessionService : Service() {
         currentSessionId = ""
         pendingResumeContext = null
         SessionStateHolder.update { it.copy(lastSnapshotInfo = null) }
+        clearSessionNotification()
         liveProvider.disconnect()
         opusDecoder.stop()
         localMic.stop()
@@ -2457,7 +2523,10 @@ class GlassSessionService : Service() {
         // Callers overlap (capture-done handler, then the tool/loop `finally`): send `0x07` only once.
         micResumeMutex.withLock {
             val resumePending = (System.currentTimeMillis() - micResumeSentAtMs) in 0..3_500L
-            if (!continuousMicActive && !resumePending) {
+            // A late reply to a `0x07` sent just before the pause can set the flag again although the
+            // microphone was closed since, so the flag only counts while audio is really arriving.
+            val streaming = continuousMicActive && System.currentTimeMillis() - lastAudioFrameMs < 1_000L
+            if (!streaming && !resumePending) {
                 Log.i(TAG, "Resuming continuous AI mic (0x07) after camera operation")
                 micResumeSentAtMs = System.currentTimeMillis()
                 lastContinuousStartSentMs = System.currentTimeMillis()
@@ -2497,12 +2566,118 @@ class GlassSessionService : Service() {
             delay(2_200L)
             if (sessionState == SessionState.Idle || pausedMicForCamera || rtspStreamingActive) return@launch
             if (bleClient.connectionState.value != BleConnectionState.READY) return@launch
+            // An acknowledged start is no proof: only audio frames show that the microphone is open.
             val noAudioYet = lastAudioFrameMs < sentAt
-            if (noAudioYet && !continuousMicActive) {
+            if (noAudioYet && !micBlockedByMode) {
                 Log.w(TAG, "No Opus frames 2.2s after 0x41 [02,01,07,01] — retrying continuous AI voice start")
                 lastContinuousStartSentMs = System.currentTimeMillis()
                 bleClient.sendFrame(GlassesCommands.startContinuousAiVoice())
             }
+        }
+    }
+
+    /** True when glasses microphone audio should be arriving right now. */
+    private fun isGlassesMicExpected(): Boolean =
+        sessionState != SessionState.Idle &&
+            bleClient.connectionState.value == BleConnectionState.READY &&
+            !pausedMicForCamera &&
+            !rtspStreamingActive &&
+            pendingSnapshot == null &&
+            pendingToolSnapshot == null &&
+            mediaSyncJob?.isActive != true &&
+            // Live vision over RTSP talks through the phone microphone; only the snapshot loop keeps this one.
+            (sessionState != SessionState.LiveVision || bleVisionLoopJob?.isActive == true)
+
+    /** Runs every heartbeat: restarts a microphone that stopped sending audio, or ends the session visibly. */
+    private suspend fun checkGlassesMic(watchdog: MicStreamWatchdog) {
+        val now = System.currentTimeMillis()
+        val action = watchdog.check(
+            nowMs = now,
+            micExpected = isGlassesMicExpected(),
+            lastFrameMs = lastAudioFrameMs,
+            lastStartMs = lastContinuousStartSentMs,
+            blocked = micBlockedByMode,
+        )
+        when (action) {
+            MicAction.NONE -> Unit
+            MicAction.RESEND, MicAction.CYCLE -> {
+                Log.w(TAG, "No glasses mic audio for ${now - lastAudioFrameMs}ms in $sessionState (blocked=$micBlockedByMode) — $action")
+                continuousMicActive = false
+                if (action == MicAction.CYCLE) {
+                    bleClient.sendFrame(GlassesCommands.stopAiVoice())
+                    delay(MIC_STOP_SETTLE_MS)
+                }
+                // The camera may have taken over, or the session ended, during the pause above.
+                if (!isGlassesMicExpected()) return
+                // Stamped so the `0x73 [03,01]` echo is not mistaken for a button press.
+                lastContinuousStartSentMs = System.currentTimeMillis()
+                bleClient.sendFrame(GlassesCommands.startContinuousAiVoice())
+            }
+            MicAction.GIVE_UP -> {
+                // Let a running answer finish; the next heartbeat asks again.
+                if (modelSpeakingActive || pcmPlayer.isAudible()) return
+                Log.e(TAG, "Glasses mic did not come back — ending the session")
+                endSessionForDeadMic()
+            }
+        }
+    }
+
+    /** Ends the running session (only if it is still [gen]) with an error tone; false if there was none. */
+    private suspend fun endSessionWithError(gen: Int = liveSessionGen): Boolean {
+        val ended = stateMutex.withLock {
+            (gen == liveSessionGen && sessionState != SessionState.Idle).also { if (it) sessionState = SessionState.Idle }
+        }
+        if (!ended) return false
+        cuePlayer.play(SoundCue.ERROR)
+        stopRealtimeInternal(sendBleEnd = false)
+        return true
+    }
+
+    /** The glasses stopped answering on an open link: end the session and reconnect. */
+    private fun startLinkRecovery(reason: String) {
+        val mac = activeMac.ifBlank { prefs.savedDeviceMac }.uppercase()
+        if (mac.isBlank() || linkRecovery.isRunning || isRepairingBond) return
+        recoveringMac = mac
+        lastBleStallReconnectMs = System.currentTimeMillis()
+        if (linkRecovery.start()) Log.w(TAG, "Reconnecting BLE link to $mac: $reason")
+    }
+
+    private fun linkRecoveringStatus(): String = getString(
+        if (sessionResume.isPending) R.string.svc_link_recovering_resume else R.string.svc_link_recovering
+    )
+
+    /** Picks up the conversation the link stall ended, unless the user already did something else. */
+    private suspend fun resumeStalledSession(settleMs: Long) {
+        // The gate opens before the post-connect setup is through; do not mix the microphone start into it.
+        authMutex.withLock { }
+        // The glasses answer the stop frames first; that answer must not reach the new session.
+        delay(settleMs)
+        if (sessionState != SessionState.Idle || !gatePassed ||
+            bleClient.connectionState.value != BleConnectionState.READY
+        ) {
+            Log.i(TAG, "Not resuming the conversation after the stall (state=$sessionState gate=$gatePassed)")
+            sessionResume.clear()
+            return
+        }
+        val plan = sessionResume.take(System.currentTimeMillis())
+        if (plan == null) {
+            Log.i(TAG, "Not resuming the conversation: the reconnect took too long")
+            SessionStateHolder.update { it.copy(statusLine = getString(R.string.svc_link_restored_ended)) }
+            return
+        }
+        Log.i(TAG, "Resuming conversation ${plan.sessionId} after the stall: ${plan.trigger}")
+        loadConversation(plan.sessionId)
+        dispatchTrigger(plan.trigger)
+    }
+
+    private fun endSessionForDeadMic() {
+        val gen = liveSessionGen
+        // Separate coroutine: stopping the session cancels the heartbeat loop that calls this.
+        scope.launch {
+            if (!endSessionWithError(gen)) return@launch
+            SessionStateHolder.update { it.copy(statusLine = getString(R.string.svc_mic_stopped)) }
+            bleClient.sendFrame(GlassesCommands.stopAiVoice())
+            bleClient.sendFrame(GlassesCommands.voiceState(VoiceState.LISTENING))
         }
     }
 
@@ -3042,6 +3217,12 @@ class GlassSessionService : Service() {
             stopRealtimeInternal(sendBleEnd = true)
             delay(250L)
         }
+        loadConversation(sessionId)
+        dispatchTrigger(TriggerInput.AiButtonSingle)
+    }
+
+    /** Makes [sessionId] the current conversation, so the next session start continues it. */
+    private fun loadConversation(sessionId: String) {
         val history = timelineDb.listBySession(sessionId)
         currentSessionId = sessionId
         sessionTurns.clear()
@@ -3072,11 +3253,11 @@ class GlassSessionService : Service() {
                 lastSnapshotInfo = null,
             )
         }
-        dispatchTrigger(TriggerInput.AiButtonSingle)
     }
 
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
+        val micWatchdog = MicStreamWatchdog()
         heartbeatJob = scope.launch {
             while (isActive && sessionState != SessionState.Idle) {
                 delay(2_000L)
@@ -3089,15 +3270,11 @@ class GlassSessionService : Service() {
                         now > snapshotTransferUntilMs &&
                         mediaSyncJob?.isActive != true
                     if (stalled) {
-                        val mac = activeMac.ifBlank { prefs.savedDeviceMac }
-                        if (mac.isNotBlank()) {
-                            lastBleStallReconnectMs = now
-                            Log.w(TAG, "BLE data path stalled (${now - lastBleActivityMs}ms silent) — auto-reconnecting GATT")
-                            SessionStateHolder.update { it.copy(statusLine = "안경 통신 멈춤 감지 · 자동 재연결 중...") }
-                            bleClient.disconnect()
-                            delay(400L)
-                            connectToDevice(mac.uppercase())
-                        }
+                        startLinkRecovery("no BLE data for ${now - lastBleActivityMs}ms")
+                    } else if (now - lastBleActivityMs < BLE_LINK_SILENT_MS) {
+                        // With heartbeats unanswered too, the link is the problem, not the microphone:
+                        // giving up on the microphone here would end the session before the reconnect.
+                        checkGlassesMic(micWatchdog)
                     }
                 }
             }
@@ -3208,6 +3385,7 @@ class GlassSessionService : Service() {
         turnSnapshotPath = null
 
         if (user.isEmpty() && assistant.isEmpty() && snap == null) return
+        sessionResume.onTurn()
 
         val sid = currentSessionId.ifBlank { "sess_${System.currentTimeMillis()}".also { currentSessionId = it } }
         val mode = when {
@@ -3360,6 +3538,7 @@ class GlassSessionService : Service() {
     }
 
     private fun disconnectAndStop(status: String) {
+        linkRecovery.cancel()
         wasEverConnected = false
         stopRealtimeInternal(sendBleEnd = false)
         bleClient.stopScan()
@@ -3422,28 +3601,17 @@ class GlassSessionService : Service() {
         }.onFailure { Log.w(TAG, "MicGrantActivity could not be started: ${it.message}") }
     }
 
+    /** Session texts ("listening...") must not outlive the session in the ongoing notification. */
+    private fun clearSessionNotification() {
+        if (!notificationShowsSession) return
+        notificationShowsSession = false
+        val notif = buildNotification(getString(R.string.svc_ready_short))
+        runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, notif) }
+    }
+
     private fun ensureForeground(contentText: String) {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pi = PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("OpenLens")
-            .setContentText(contentText)
-            .setOngoing(true)
-            .setSilent(true)
-            .setShowWhen(false)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
-            .setContentIntent(pi)
-            .build()
+        notificationShowsSession = sessionState != SessionState.Idle
+        val notif = buildNotification(contentText)
 
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -3476,6 +3644,30 @@ class GlassSessionService : Service() {
         }
     }
 
+    private fun buildNotification(contentText: String): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("OpenLens")
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+            .setContentIntent(pi)
+            .build()
+    }
+
     companion object {
         private const val TAG = "GlassSessionService"
         private const val LEGACY_CHANNEL_ID = "openlens_session"
@@ -3487,9 +3679,19 @@ class GlassSessionService : Service() {
         /** Auto-reconnect GATT if an active session gets zero BLE replies for this long. */
         private const val BLE_STALL_RECONNECT_MS = 12_000L
         private const val BLE_STALL_RECONNECT_COOLDOWN_MS = 30_000L
+        /** Pause between stopping the microphone / the camera Wi-Fi and opening the microphone again. */
+        private const val RESUME_AFTER_STOP_MS = 500L
+        private const val RESUME_AFTER_WIFI_MS = 2_500L
+        /** Heartbeats are answered every 2 s; without any reply for this long the whole link is suspect. */
+        private const val BLE_LINK_SILENT_MS = 5_000L
         private const val MAX_LIVE_AUTO_RECONNECTS = 1
         /** `0x0B` is acknowledged in 50-75 ms; a snapshot sent 176 ms after it was accepted on the device. */
         private const val MIC_STOP_SETTLE_MS = 150L
+        /**
+         * `0x41` busy modes that can keep the microphone closed for long (docs/protocol.md, section 7).
+         * Snapshot (`0x06`) and RTSP shutdown (`0x14`) clear within about 2.5 s, so they are retried normally.
+         */
+        private val MIC_BLOCKING_MODES = setOf(0x01, 0x02, 0x04, 0x05, 0x08, 0x21)
         private const val RTSP_SNAPSHOT_MAX_AGE_MS = 2_500L
         /** How long a chunk transfer may run before its chunks count as strays. */
         private const val SNAPSHOT_TRANSFER_WINDOW_MS = 10_000L
